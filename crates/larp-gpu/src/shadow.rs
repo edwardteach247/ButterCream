@@ -2478,6 +2478,48 @@ fn plan_stale_piece_spans(
     }
 }
 
+/// Clears provisional `copied` page stamps (and optional `cold_skip` chunk
+/// verification stamps) for every page in `[from, to)` overlapped by an
+/// excluded GPU-owned span so excluded spans are retried after ownership ends
+/// even if the title never writes those pages again.
+fn clear_provisional_stamps(
+    start: usize,
+    copied: &mut [u64],
+    mut verified: Option<&mut [u64]>,
+    from: usize,
+    to: usize,
+    excluded: &[(usize, usize)],
+) -> bool {
+    if from >= to || excluded.is_empty() {
+        return false;
+    }
+    let base = start / PAGE;
+    let base_chunk = base / cold_skip::CHUNK_PAGES;
+    let mut cleared = false;
+    for &(a, b) in excluded {
+        let lo = a.max(from);
+        let hi = b.min(to);
+        if lo >= hi {
+            continue;
+        }
+        cleared = true;
+        let first_page = lo / PAGE;
+        let last_page = (hi - 1) / PAGE;
+        for page in first_page..=last_page {
+            if let Some(slot) = page.checked_sub(base).and_then(|i| copied.get_mut(i)) {
+                *slot = 0;
+            }
+            if let Some(v) = verified.as_deref_mut() {
+                let chunk = page / cold_skip::CHUNK_PAGES;
+                if let Some(slot) = chunk.checked_sub(base_chunk).and_then(|i| v.get_mut(i)) {
+                    *slot = 0;
+                }
+            }
+        }
+    }
+    cleared
+}
+
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
 // Only the first or last unequal chunk needs a byte-wise search.
 const DIFF_CHUNK: usize = 32;
@@ -5618,13 +5660,22 @@ impl Shadow {
                 }
                 drop(_takes_held);
                 drop(before);
+                let complete = !self.is_window_flag() || excluded.is_empty();
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
                 if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
                     let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(at) = copied.get_mut(page - base) {
-                        *at = now;
+                        *at = if complete { now } else { 0 };
+                    }
+                    if !complete {
+                        let mut verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
+                        let chunk = page / cold_skip::CHUNK_PAGES;
+                        let base_chunk = base / cold_skip::CHUNK_PAGES;
+                        if let Some(slot) = chunk.checked_sub(base_chunk).and_then(|i| verified.get_mut(i)) {
+                            *slot = 0;
+                        }
                     }
                 }
             }
@@ -5703,13 +5754,18 @@ impl Shadow {
     fn update_final(&self, gaps: &[(usize, usize)]) -> Option<usize> {
         let mut any = false;
         let mut bytes = 0;
+        let mut short_finals: Vec<(usize, usize)> = Vec::new();
         // The parts outside final ranges, each with its gap.
         let mut pieces: Vec<(usize, usize, (usize, usize))> = Vec::new();
         for &(from, to) in gaps {
             let once = |a: usize, b: usize| {
                 #[cfg(feature = "diagnostics")]
                 crate::regions::why(a, b, crate::regions::Why::Final);
-                self.copy(a, b)
+                let (n, skipped) = self.copy_inner(a, b, true);
+                if skipped || n != b - a {
+                    short_finals.push((a, b));
+                }
+                n
             };
             match crate::finals::refresh(&self.held, from, to, crate::finals::Path::Refresh, once) {
                 Some((plain, copied)) => {
@@ -5729,7 +5785,14 @@ impl Shadow {
             let plain: usize = pieces.iter().map(|p| p.1 - p.0).sum();
             crate::askwhy::finals(all - plain);
         }
-        Some(bytes + self.update_pieces(&pieces))
+        let copied = bytes + self.update_pieces(&pieces);
+        if !short_finals.is_empty() {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let mut stamps = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let mut verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
+            clear_provisional_stamps(start, &mut stamps, Some(&mut *verified), start, end, &short_finals);
+        }
+        Some(copied)
     }
 
     /// Brings `pieces` (in order, apart; each with the gap of
@@ -5852,7 +5915,7 @@ impl Shadow {
                     crate::safecopy::prefetch_read_t0(na as *const u8, nlen);
                 }
             }
-            bytes += self.copy(a, b);
+            bytes += self.copy_inner(a, b, true).0;
         }
         bytes
     }
@@ -5906,9 +5969,12 @@ impl Shadow {
                         crate::regions::asked(from, us);
                         crate::askwhy::asked(from, to, us);
                     }
-                    let copied =
+                    let (copied, excluded) =
                         self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
-                    if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
+                    if excluded {
+                        let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                        spans.remove(&(from, to));
+                    } else if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
                         let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
                         if spans.len() >= 8192 {
                             spans.clear();
@@ -5942,7 +6008,7 @@ impl Shadow {
                 } else {
                     crate::watch::subpages(from, to)
                 };
-                let copied = self.copy_stale(
+                let (copied, excluded) = self.copy_stale(
                     from,
                     to,
                     now,
@@ -5950,7 +6016,10 @@ impl Shadow {
                     &subs,
                     skip.then_some(marks.as_slice()),
                 );
-                if let Some(ep) = crate::watch::clean_ahead_or_journal(from, to, now, None) {
+                if excluded {
+                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                    spans.remove(&(from, to));
+                } else if let Some(ep) = crate::watch::clean_ahead_or_journal(from, to, now, None) {
                     let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
                     if spans.len() >= 8192 {
                         spans.clear();
@@ -5977,9 +6046,12 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied =
+                let (copied, excluded) =
                     self.copy_stale(from, to, now, &written, &[], skip.then_some(marks.as_slice()));
-                if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
+                if excluded {
+                    let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
+                    spans.remove(&(from, to));
+                } else if let Some(ep) = crate::watch::clean_guarded_or_journal(from, to, now, None) {
                     let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
                     if spans.len() >= 8192 {
                         spans.clear();
@@ -6023,7 +6095,7 @@ impl Shadow {
         written: &[(usize, u64)],
         subs: &[(usize, u64, u64, u16)],
         marks: Option<&[(usize, u64)]>,
-    ) -> usize {
+    ) -> (usize, bool) {
         let mut runs = Scratch::take(&RUNS_SCRATCH);
         #[cfg(feature = "diagnostics")]
         let mut why = Scratch::take(&WHY_SCRATCH);
@@ -6058,6 +6130,7 @@ impl Shadow {
             crate::askwhy::said(y - x);
         }
         let mut bytes = 0;
+        let mut excluded_any = false;
         for (i, &(a, b)) in runs.iter().enumerate() {
             if let Some(&(na, nb)) = runs.get(i + 1) {
                 let nlen = nb.saturating_sub(na);
@@ -6067,64 +6140,113 @@ impl Shadow {
                     crate::safecopy::prefetch_read_t0(na as *const u8, nlen);
                 }
             }
-            bytes += self.copy(a, b);
+            let (n, skipped) = self.copy_inner(a, b, true);
+            bytes += n;
+            excluded_any |= skipped;
         }
         if marks.is_some() {
             COLD_SKIP[0].fetch_add(walked as u64, Ordering::Relaxed);
             COLD_SKIP[1].fetch_add(passed as u64, Ordering::Relaxed);
         }
-        bytes
+        (bytes, excluded_any)
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        self.copy_inner(from, to, false).0
+    }
+
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
+    /// returning `(bytes_copied, excluded_any)`. On window shadows with
+    /// `skip_taken`, guards each <=256 KiB slice with `TakesHeld` so a
+    /// concurrent `regions::take` cannot race between the exclusion check and
+    /// the copy; when `clear_stamps` is true, clears provisional `copied` and
+    /// `cold_skip` `verified` stamps for every page overlapped by an excluded
+    /// GPU-owned span so the watch retries them after ownership ends.
+    fn copy_inner(&self, from: usize, to: usize, clear_stamps: bool) -> (usize, bool) {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         if from >= to {
-            return 0;
+            return (0, false);
         }
         // One read of the region map both decides and drives the copy: a
         // buffer taken or let go after it is seen at the next copy, never
         // half in this one (`taken_in` is empty, without allocating, when
         // nothing is taken). Windows only: a title buffer's copy mirrors its
         // own range as before.
-        let mut taken = if self.is_window_flag() && !self.is_owned_flag() && self.skip_taken {
-            crate::regions::taken_in(from, to)
-        } else {
-            Vec::new()
-        };
-        if !taken.is_empty() && reclaim_orphaned_taken(from, to - from) > 0 {
-            taken = crate::regions::taken_in(from, to);
+        let check_taken = self.is_window_flag() && !self.is_owned_flag() && self.skip_taken;
+        if !check_taken {
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read(from, to);
+            // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+            let at = unsafe { self.data.add(from - start) };
+            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            self.card_changed(from - start, to - start);
+            return (to - from, false);
         }
-        if !taken.is_empty() {
-            let mut copied = 0;
-            let spans = outside(from, to, taken);
-            for (i, &(lo, hi)) in spans.iter().enumerate() {
-                if let Some(&(nlo, nhi)) = spans.get(i + 1) {
-                    let nlen = nhi.saturating_sub(nlo);
-                    if nlen >= 16384 {
-                        crate::safecopy::prefetch_read_nta(nlo as *const u8, nlen);
-                    } else {
-                        crate::safecopy::prefetch_read_t0(nlo as *const u8, nlen);
+        // Reclaim any orphaned `Owner::Taken` entries outside `TakesHeld`
+        // (`reclaim_orphaned_starts` locks `TAKEN_REG_LOCK` and `BUFFERS`).
+        if !crate::regions::taken_in(from, to).is_empty() {
+            let _ = reclaim_orphaned_taken(from, to - from);
+        }
+        let mut copied = 0usize;
+        let mut excluded_any = false;
+        let mut at_addr = from;
+        while at_addr < to {
+            let chunk_end = at_addr.saturating_add(4 * PAGE).min(to);
+            let excluded = {
+                let _takes_held = crate::regions::TakesHeld::new();
+                let taken = crate::regions::taken_in(at_addr, chunk_end);
+                if taken.is_empty() {
+                    #[cfg(feature = "diagnostics")]
+                    crate::regions::read(at_addr, chunk_end);
+                    // SAFETY: inside the mapping (`at_addr..chunk_end` <= `[start, end)`).
+                    let at = unsafe { self.data.add(at_addr - start) };
+                    crate::host::copy_mapped(at, at_addr as *const u8, chunk_end - at_addr, false);
+                    self.card_changed(at_addr - start, chunk_end - start);
+                    copied += chunk_end - at_addr;
+                    Vec::new()
+                } else {
+                    let spans = outside(at_addr, chunk_end, taken.clone());
+                    for (i, &(lo, hi)) in spans.iter().enumerate() {
+                        if let Some(&(nlo, nhi)) = spans.get(i + 1) {
+                            let nlen = nhi.saturating_sub(nlo);
+                            if nlen >= 16384 {
+                                crate::safecopy::prefetch_read_nta(nlo as *const u8, nlen);
+                            } else {
+                                crate::safecopy::prefetch_read_t0(nlo as *const u8, nlen);
+                            }
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        crate::regions::read(lo, hi);
+                        // SAFETY: inside the mapping (`lo` and `hi` are within `[at_addr, chunk_end)` <= `[start, end)`).
+                        let at = unsafe { self.data.add(lo - start) };
+                        crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
+                        self.card_changed(lo - start, hi - start);
+                        copied += hi - lo;
                     }
+                    taken
                 }
-                #[cfg(feature = "diagnostics")]
-                crate::regions::read(lo, hi);
-                // SAFETY: inside the mapping (`lo` and `hi` are within `[from, to)` <= `[start, end)`).
-                let at = unsafe { self.data.add(lo - start) };
-                crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
-                self.card_changed(lo - start, hi - start);
-                copied += hi - lo;
+            };
+            if !excluded.is_empty() {
+                if clear_stamps {
+                    let mut stamps = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
+                    excluded_any |= clear_provisional_stamps(
+                        start,
+                        &mut stamps,
+                        Some(&mut *verified),
+                        at_addr,
+                        chunk_end,
+                        &excluded,
+                    );
+                } else {
+                    excluded_any |= excluded.iter().any(|&(a, b)| a.max(at_addr) < b.min(chunk_end));
+                }
             }
-            return copied;
+            at_addr = chunk_end;
         }
-        #[cfg(feature = "diagnostics")]
-        crate::regions::read(from, to);
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
-        self.card_changed(from - start, to - start);
-        to - from
+        (copied, excluded_any)
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -6159,7 +6281,7 @@ impl Shadow {
             // generation, then left alone.
             let once = |a: usize, b: usize| {
                 crate::regions::why(a, b, crate::regions::Why::Final);
-                self.copy(a, b)
+                self.copy_inner(a, b, true).0
             };
             let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
                 Some((plain, bytes)) => {
@@ -6178,7 +6300,7 @@ impl Shadow {
                     }
                 }
                 crate::regions::why(a, b, crate::regions::Why::BySize);
-                copied += self.copy(a, b);
+                copied += self.copy_inner(a, b, true).0;
             }
         }
         let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
@@ -16101,5 +16223,93 @@ mod shadow_dir_tests {
             window_mapped_limit_for(false, false, false, 24 << 30, None),
             WINDOW_MAPPED_MOST_ULTRA_VRAM
         );
+    }
+
+    #[test]
+    fn clear_provisional_stamps_clears_excluded_pages_and_chunks_for_retry() {
+        use super::{PAGE, clear_provisional_stamps, cold_skip, plan_stale_spans};
+
+        let chunk_pages = cold_skip::CHUNK_PAGES;
+        let start = 0x1000_0000usize;
+        let total_pages = chunk_pages * 2;
+        let len = total_pages * PAGE;
+        let mut copied = vec![0u64; total_pages];
+        let mut verified = vec![0u64; 2];
+
+        // Provisionally stamp the full two-chunk shadow via plan_stale_spans.
+        let marks = [(start / PAGE / chunk_pages, 3u64), (start / PAGE / chunk_pages + 1, 5u64)];
+        let plan = plan_stale_spans(
+            start,
+            len,
+            &mut copied,
+            Some(&mut verified),
+            start,
+            start + len,
+            10,
+            &[],
+            &[],
+            Some(&marks),
+        );
+        assert_eq!(plan.runs, vec![(start, start + len)]);
+        assert!(copied.iter().all(|&s| s == 10));
+        assert_eq!(verified, vec![4, 6]);
+
+        // Empty or disjoint exclusions clear nothing and return false.
+        assert!(!clear_provisional_stamps(start, &mut copied, Some(&mut verified), start, start + len, &[]));
+        assert!(!clear_provisional_stamps(
+            start,
+            &mut copied,
+            Some(&mut verified),
+            start,
+            start + 2 * PAGE,
+            &[(start + 4 * PAGE, start + 5 * PAGE)],
+        ));
+        assert!(copied.iter().all(|&s| s == 10));
+        assert_eq!(verified, vec![4, 6]);
+
+        // Exact single-page exclusion clears page 1 and chunk 0 only.
+        assert!(clear_provisional_stamps(
+            start,
+            &mut copied,
+            Some(&mut verified),
+            start,
+            start + len,
+            &[(start + PAGE, start + 2 * PAGE)],
+        ));
+        assert_eq!(copied[0], 10);
+        assert_eq!(copied[1], 0);
+        assert_eq!(copied[2], 10);
+        assert_eq!(verified, vec![0, 6]);
+
+        // Subsequent refresh with no new CPU writes retries page 1 and skips chunk 1.
+        let retry = plan_stale_spans(
+            start,
+            len,
+            &mut copied,
+            Some(&mut verified),
+            start,
+            start + len,
+            11,
+            &[],
+            &[],
+            Some(&marks),
+        );
+        assert_eq!(retry.runs, vec![(start + PAGE, start + 2 * PAGE)]);
+        assert_eq!(copied[1], 11);
+        assert_eq!(verified, vec![4, 6]);
+
+        // Sub-page exclusion straddling a page boundary clears both touched pages (and works with verified: None).
+        assert!(clear_provisional_stamps(
+            start,
+            &mut copied,
+            None,
+            start,
+            start + len,
+            &[(start + 3 * PAGE - 16, start + 3 * PAGE + 16)],
+        ));
+        assert_eq!(copied[1], 11);
+        assert_eq!(copied[2], 0);
+        assert_eq!(copied[3], 0);
+        assert_eq!(copied[4], 10);
     }
 }

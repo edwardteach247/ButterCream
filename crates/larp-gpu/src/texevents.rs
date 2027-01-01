@@ -2496,6 +2496,9 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
 }
 
 fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) -> bool {
+    if !by_drain && !with_queue(|q| q.is_first_unread(late)) {
+        return false;
+    }
     let Some(mut reading) = late.begin_read(by_drain, wait_if_reading, |epoch, n| with_queue(|q| q.unreserve(epoch, n))) else {
         return false;
     };
@@ -2974,6 +2977,10 @@ struct Arena {
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
+    /// Monotonic cursor under `QUEUE`: only advances past terminal entries
+    /// (`Bytes::Read` or `Bytes::Dropped`), which can never return to
+    /// `Bytes::Waiting`. Reset to `0` whenever `uploads` is drained/replaced.
+    first_unread: usize,
     /// Title slots the events wrote, to make at the drain.
     mirrors: Vec<u64>,
     /// Title slots showing a placed texture whose first resident mip level
@@ -3061,9 +3068,38 @@ impl Queue {
         }
     }
 
-    /// A drain took the queue: clear `bytes` and advance the drain epoch.
+    /// Advances `first_unread` past terminal entries (`Read`/`Dropped`).
+    /// When `target` is `Some`, stops before `target` so the caller never
+    /// double-locks `target.state` when claiming it separately.
+    /// Must be called only while holding `QUEUE`.
+    fn advance_terminal(&mut self, target: Option<&Late>) -> usize {
+        while self.first_unread < self.uploads.len() {
+            let p = &self.uploads[self.first_unread];
+            if target.is_some_and(|t| std::ptr::eq(Arc::as_ptr(&p.late), t)) {
+                break;
+            }
+            if matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading) {
+                break;
+            }
+            self.first_unread += 1;
+        }
+        self.first_unread
+    }
+
+    /// Returns true iff `target` is currently the queue's first unread entry.
+    /// Workers must never read newer title bytes ahead of an unread predecessor
+    /// (such as a `texevents::ours` write or a bounded-out `Waiting` entry).
+    fn is_first_unread(&mut self, target: &Late) -> bool {
+        let first = self.advance_terminal(Some(target));
+        self.uploads
+            .get(first)
+            .is_some_and(|p| std::ptr::eq(Arc::as_ptr(&p.late), target))
+    }
+
+    /// A drain took the queue: clear `bytes`, reset `first_unread`, and advance the drain epoch.
     fn taken(&mut self) {
         self.bytes = 0;
+        self.first_unread = 0;
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -6177,6 +6213,7 @@ mod partial_unmap_tests {
         }
         with_queue(|q| {
             q.uploads.retain(|p| p.late.address != addr_a);
+            q.first_unread = 0;
             q.unbind.retain(|(h, _)| *h != slot_a);
         });
     }
@@ -7716,11 +7753,12 @@ pub(crate) fn take() -> Option<Drained> {
     };
     let (pending, mirrors, unbind, mut remakes) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
+            let first = q.advance_terminal(None);
             let unread = |p: &&Pending| {
                 p.late.left_by.load(std::sync::atomic::Ordering::Acquire) != drain_id
                     && matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)
             };
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            q.uploads[first..].iter().filter(unread).map(|p| p.late.clone()).collect()
         });
         // First pass in reverse order without blocking on items workers are
         // actively reading from the front, so the submit thread and background
@@ -7741,13 +7779,15 @@ pub(crate) fn take() -> Option<Drained> {
         }
         let taken = with_queue(|q| {
             let is_left = |p: &Pending| p.late.left_by.load(std::sync::atomic::Ordering::Acquire) == drain_id;
-            if q.uploads.iter().any(|p| !is_left(p) && matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            let first = q.advance_terminal(None);
+            if q.uploads[first..].iter().any(|p| !is_left(p) && matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
             }
             let (ready, mirrors) = if q.uploads.iter().any(is_left) {
                 let (kept, ready): (Vec<Pending>, Vec<Pending>) =
                     std::mem::take(&mut q.uploads).into_iter().partition(is_left);
                 q.uploads = kept;
+                q.first_unread = 0;
                 if ready.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() && virtual_remakes.is_empty() {
                     return Some(None);
                 }
@@ -9398,6 +9438,66 @@ mod reading_and_filled_tests {
         assert!(matches!(*late.state(), Bytes::Reading));
         drop(reading);
         assert!(matches!(*late.state(), Bytes::Waiting));
+    }
+
+    #[test]
+    fn first_unread_head_gate_is_monotonic_and_preserves_8ms_wait_cap() {
+        use std::time::{Duration, Instant};
+
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let Some(shape) = handle_shape(&key, 0) else { return };
+        let a = Late::new(Hosted::dummy_for_test(), shape.clone(), 0x7E57_0000_5000);
+        let b = Late::new(Hosted::dummy_for_test(), shape.clone(), 0x7E57_0000_6000);
+        let c = Late::new(Hosted::dummy_for_test(), shape.clone(), 0x7E57_0000_7000);
+        let absent = Late::new(Hosted::dummy_for_test(), shape, 0x7E57_0000_8000);
+
+        let mut q = Queue::default();
+        q.uploads.push(Pending { late: Arc::clone(&a), frame: 1 });
+        q.uploads.push(Pending { late: Arc::clone(&b), frame: 1 });
+        q.uploads.push(Pending { late: Arc::clone(&c), frame: 1 });
+
+        // Workers cannot jump ahead of unread head `a`, and absent entries are rejected.
+        assert_eq!(q.first_unread, 0);
+        assert!(q.is_first_unread(&a));
+        assert!(!q.is_first_unread(&b));
+        assert!(!q.is_first_unread(&c));
+        assert!(!q.is_first_unread(&absent));
+        assert_eq!(q.first_unread, 0);
+        assert!(!read_late_inner(&absent, false, false));
+        assert!(matches!(*absent.state(), Bytes::Waiting));
+
+        // While `a` is actively being read, `b` stays gated and the drain wait cap stays 8 ms.
+        let reading_a = a.begin_read(false, false, |_, _| {}).unwrap();
+        assert!(!q.is_first_unread(&b));
+        assert_eq!(q.first_unread, 0);
+        assert_eq!(BYTES_READING_WAIT_CAP, Duration::from_millis(8));
+        let waiter = Arc::clone(&a);
+        let started = Instant::now();
+        let acquired = std::thread::spawn(move || waiter.begin_read(true, true, |_, _| {}).is_some())
+            .join()
+            .unwrap();
+        assert!(!acquired);
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        // Completing `a` (terminal Read) advances cursor monotonically to `b`.
+        assert!(reading_a.settle(Bytes::Read(None, 0)));
+        assert!(q.is_first_unread(&b));
+        assert_eq!(q.first_unread, 1);
+        assert!(!q.is_first_unread(&a));
+        assert!(!q.is_first_unread(&c));
+
+        // Releasing `b` (terminal Dropped) advances cursor monotonically to `c`.
+        assert_eq!(drop_for_release(&b.state, &b.settled), Some(0));
+        assert!(q.is_first_unread(&c));
+        assert_eq!(q.first_unread, 2);
+        assert!(!q.is_first_unread(&b));
+
+        // Completing `c` advances cursor to queue length, and `taken()` resets it to 0.
+        *c.state() = Bytes::Read(None, 0);
+        assert_eq!(q.advance_terminal(None), 3);
+        assert_eq!(q.first_unread, 3);
+        q.taken();
+        assert_eq!(q.first_unread, 0);
     }
 
     #[test]
