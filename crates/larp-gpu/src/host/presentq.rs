@@ -575,6 +575,25 @@ pub(crate) fn wait_queue_on_copy_done(host: &Host, queue: usize, value: u64) -> 
     true
 }
 
+/// Lock-free completion poll for `HostList::tail_copy_done` (BNT-219): lets
+/// `list::recycle_batch` recycle all non-waiting lists immediately before
+/// blocking on any in-flight `TailQueue::done` fence.
+#[inline]
+pub(crate) fn copy_done_completed(host: &Host, value: u64) -> bool {
+    if value == 0 {
+        return true;
+    }
+    let done = if present_live() {
+        side(host).map(|s| &s.copy_done)
+    } else {
+        tail_overlap().tail_queue.get().and_then(Option::as_ref).map(|tq| &tq.done)
+    };
+    let Some(done) = done else {
+        return true;
+    };
+    super::fence_completed_value(done) >= value
+}
+
 /// Bounded CPU wait on the active tail queue's completion fence before recycling
 /// a `HostList` allocator (`clear_into` / `Drop`) that executed on `TailGraphics`.
 pub(crate) fn wait_copy_done_cpu(host: &Host, value: u64, timeout: std::time::Duration) -> bool {

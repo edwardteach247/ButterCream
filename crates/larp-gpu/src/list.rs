@@ -2950,6 +2950,8 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
     let rb_start = std::time::Instant::now();
     let mut clear_us = 0u64;
     let mut release_us = 0u64;
+    let mut tail_wait_us = 0u64;
+    let mut deferred_tail: Vec<(usize, u64, Box<crate::host::HostList>)> = Vec::new();
     let mut uploads_n = 0usize;
     let total_lists: usize = batch.iter().map(|(l, _)| l.len()).sum();
     let mut next_list_id = crate::host::fresh_id_batch(total_lists as u64);
@@ -3115,9 +3117,19 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 let id = next_list_id;
                 next_list_id += 1;
                 if !host.released() {
+                    if host.tail_copy_pending() {
+                        // BNT-219: defer pending TailQueue::done fence waits past Pass 1
+                        // so non-waiting lists refill IDLE pools without head-of-line stalling.
+                        // Reserve its projected IDLE slot now so Pass 1 does not over-admit.
+                        projected[kind] += 1;
+                        deferred_tail.push((kind, id, host));
+                        continue;
+                    }
                     let t = std::time::Instant::now();
-                    host.release_owned_with_id(id, &mut reap);
-                    release_us = release_us.saturating_add(t.elapsed().as_micros() as u64);
+                    let tw = host.release_owned_with_id(id, &mut reap);
+                    tail_wait_us = tail_wait_us.saturating_add(tw);
+                    release_us =
+                        release_us.saturating_add((t.elapsed().as_micros() as u64).saturating_sub(tw));
                 }
             }
             let bytes = host.idle_bytes();
@@ -3159,6 +3171,31 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
         }
     }
     let idle_us = t_idle.elapsed().as_micros() as u64;
+    // BNT-219 Pass 2: now that non-waiting lists are already published back to IDLE,
+    // wait on any lists still awaiting TailQueue::done and recycle them safely.
+    if !deferred_tail.is_empty() {
+        let mut tail_idle: [Vec<Idle>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut tail_reap = crate::host::DeferredReap::default();
+        for (kind, id, mut host) in deferred_tail {
+            let t = std::time::Instant::now();
+            let tw = host.release_owned_with_id(id, &mut tail_reap);
+            tail_wait_us = tail_wait_us.saturating_add(tw);
+            release_us =
+                release_us.saturating_add((t.elapsed().as_micros() as u64).saturating_sub(tw));
+            let bytes = host.idle_bytes();
+            tail_idle[kind].push(Idle(host, bytes));
+        }
+        tail_reap.flush_recycled();
+        for (kind, hosts) in tail_idle.into_iter().enumerate() {
+            if !hosts.is_empty() {
+                push_idle_distributed(kind, hosts, &mut dropped_hosts);
+            }
+        }
+        if !tail_reap.is_empty() {
+            let upload_bytes = tail_reap.upload_bytes();
+            crate::host::reap_now(upload_bytes, (tail_reap, Vec::<Idle>::new(), Vec::<Vec<u8>>::new()));
+        }
+    }
     let t_reap = std::time::Instant::now();
     let dropped_n = dropped_hosts.len();
     if !reap.is_empty() || !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
@@ -3177,6 +3214,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             dropped_n,
             clear_ms = format_args!("{:.2}", clear_us as f64 / 1000.0),
             release_ms = format_args!("{:.2}", release_us as f64 / 1000.0),
+            tail_wait_ms = format_args!("{:.2}", tail_wait_us as f64 / 1000.0),
             flush_ms = format_args!("{:.2}", flush_us as f64 / 1000.0),
             states_ms = format_args!("{:.2}", states_us as f64 / 1000.0),
             idle_ms = format_args!("{:.2}", idle_us as f64 / 1000.0),

@@ -35857,21 +35857,32 @@ impl HostList {
     /// `larp-land`): uses `Mutex::get_mut()` across every field (~1,600 fewer
     /// mutex acquisitions/frame) and batches scratch chunks + allocator leases
     /// into `reap` so they return in one lock per landed flight.
-    pub(crate) fn release_owned(&mut self, reap: &mut DeferredReap) {
-        self.release_owned_with_id(fresh_id(), reap);
+    pub(crate) fn tail_copy_pending(&self) -> bool {
+        let tail_val = self.tail_copy_done.load(Ordering::Acquire);
+        tail_val != 0
+            && host_if_initialized().is_some_and(|h| !presentq::copy_done_completed(h, tail_val))
     }
 
-    pub(crate) fn release_owned_with_id(&mut self, new_id: u64, reap: &mut DeferredReap) {
+    pub(crate) fn release_owned(&mut self, reap: &mut DeferredReap) {
+        let _ = self.release_owned_with_id(fresh_id(), reap);
+    }
+
+    pub(crate) fn release_owned_with_id(&mut self, new_id: u64, reap: &mut DeferredReap) -> u64 {
         let tail_val = std::mem::replace(self.tail_copy_done.get_mut(), 0);
-        if tail_val != 0
+        let tail_wait_us = if tail_val != 0
             && let Some(h) = host_if_initialized()
-            && !presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2))
         {
-            tracing::error!(
-                tail_val,
-                "tail_overlap: HostList::release_owned_with_id timed out waiting for TailQueue::done (NS3-9.2)"
-            );
-        }
+            let tw_start = std::time::Instant::now();
+            if !presentq::wait_copy_done_cpu(h, tail_val, std::time::Duration::from_secs(2)) {
+                tracing::error!(
+                    tail_val,
+                    "tail_overlap: HostList::release_owned_with_id timed out waiting for TailQueue::done (NS3-9.2)"
+                );
+            }
+            tw_start.elapsed().as_micros() as u64
+        } else {
+            0
+        };
         let stamp = std::mem::replace(self.live_stamp.get_mut(), 0);
         if stamp != 0 {
             reap.push_retire_live(stamp);
@@ -36111,6 +36122,7 @@ impl HostList {
                 }
             }
         }
+        tail_wait_us
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
