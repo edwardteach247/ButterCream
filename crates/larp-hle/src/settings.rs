@@ -1121,19 +1121,24 @@ pub use extra::{
     shader_heap_is,
 };
 
-/// Cached `raw_reflections` menu choice (`menu_style.ini`, default `true` = on).
-static RAW_REFLECTIONS: AtomicBool = AtomicBool::new(true);
+/// Cached `raw_reflections` menu choice (`menu_style.ini`, default `false` = off; opt-in
+/// via F10 or `LARP_RR_RAW=1` — stock spatial filter + DLSS-RR avoids BNT-204/205 floor sparkle).
+static RAW_REFLECTIONS: AtomicBool = AtomicBool::new(false);
 
-/// Whether `raw_reflections` is enabled in the settings menu (default `true`).
+/// Whether `raw_reflections` is enabled in the settings menu (default `false`).
 pub fn raw_reflections() -> bool {
     RAW_REFLECTIONS.load(Ordering::Relaxed)
 }
 
 /// Syncs `raw_reflections` from `menu_style.ini` beside `settings`.
 pub fn sync_raw_reflections(settings: &Path) -> bool {
-    let on = !matches!(
-        menu_value(settings, "raw_reflections").as_deref().map(str::trim),
-        Some("0" | "off" | "false" | "no")
+    let on = matches!(
+        menu_value(settings, "raw_reflections")
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "on" | "true" | "yes")
     );
     RAW_REFLECTIONS.store(on, Ordering::Relaxed);
     on

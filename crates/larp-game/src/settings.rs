@@ -1788,7 +1788,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     SettingDef { key: "legacy_nan_scrub", env: "LARP_NAN_SCRUB", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "System", consumer_id: "larp_gpu::legacy" },
     SettingDef { key: "native_input", env: "LARP_NATIVE_INPUT", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::native" },
     SettingDef { key: "upscaler_sharpener", env: "LARP_SHARPEN_MODE", store: SettingStore::MenuStyle, default: "rcas", domain: "rcas|cas|nis", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::sharpen" },
-    SettingDef { key: "raw_reflections", env: "LARP_RR_RAW", store: SettingStore::MenuStyle, default: "1", domain: "1|0", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::rrraw" },
+    SettingDef { key: "raw_reflections", env: "LARP_RR_RAW", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::rrraw" },
     SettingDef { key: "texture_sharpness", env: "LARP_TEXTURE_SHARPNESS", store: SettingStore::MenuStyle, default: "sharp", domain: "sharp|soft|off", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Performance", consumer_id: "larp_gpu::sampler::ask_texture_sharpness" },
     SettingDef { key: "color_filter", env: "LARP_COLOR_FILTER", store: SettingStore::MenuStyle, default: "0", domain: "0|10|20|30|40|50|60|70|80|90|100", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Display", consumer_id: "larp_gpu::color_filter" },
     SettingDef { key: "phone_touch", env: "LARP_PHONE_TOUCH", store: SettingStore::MenuStyle, default: "0", domain: "0|1", when: SettingApplyWhen::Restart, affects_shader_cache: false, f10_page: "Controls", consumer_id: "larp_hle::native::phone_touch" },
@@ -2096,7 +2096,8 @@ pub fn map_menu_ini_value(key: &str, value: &str) -> Option<&'static str> {
             "frosting" => Some("frosting"),
             _ => None,
         },
-        "panel_small_detail" | "raw_reflections" => (value == "0").then_some("0"),
+        "panel_small_detail" => (value == "0").then_some("0"),
+        "raw_reflections" => (value == "1").then_some("1"),
         "advisor" => (value == "0").then_some("1"),
         "display_mode" => match value {
             "windowed" => Some("windowed"),

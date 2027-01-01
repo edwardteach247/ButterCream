@@ -2305,8 +2305,8 @@ mod guest_text_lock_tests {
         assert_eq!(map_menu_ini_value("upscaler_sharpener", "fsr"), None);
 
         assert_eq!(lookup("raw_reflections"), "LARP_RR_RAW");
-        assert_eq!(map_menu_ini_value("raw_reflections", "0"), Some("0"));
-        assert_eq!(map_menu_ini_value("raw_reflections", "1"), None);
+        assert_eq!(map_menu_ini_value("raw_reflections", "1"), Some("1"));
+        assert_eq!(map_menu_ini_value("raw_reflections", "0"), None);
 
         assert_eq!(lookup("texture_sharpness"), "LARP_TEXTURE_SHARPNESS");
         assert_eq!(map_menu_ini_value("texture_sharpness", "sharp"), Some("sharp"));
