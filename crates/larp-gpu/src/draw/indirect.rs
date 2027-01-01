@@ -1177,8 +1177,13 @@ impl State {
                         }
                         ExpandedQuadChoice::KeepBase => (p, base_pipe),
                         ExpandedQuadChoice::Drop => {
+                            // BNT-217: quad_pipeline() returns None only while a <=1px
+                            // quad-mask variant is compiling (W22A-19(c)). Report
+                            // PipelinePending so list.rs does not log a false
+                            // unsupported-signature "indirect execution: dropped" WARN.
+                            note_silent_drop(SilentDropReason::QuadPipeline);
                             self.queried(list, false);
-                            return IndirectOutcome::Dropped;
+                            return IndirectOutcome::PipelinePending;
                         }
                     }
                 } else {
@@ -1263,7 +1268,10 @@ impl State {
                 && (ind_flags & IND_FLAG_MDEI_QUAD_PIXELS) != 0
             {
                 let Some(p_eff) = self.quad_pipeline(p) else {
-                    return IndirectOutcome::Dropped;
+                    // BNT-217: transient quad-variant compile hide (W22A-19(c)),
+                    // not an unsupported indirect signature.
+                    note_silent_drop(SilentDropReason::QuadPipeline);
+                    return IndirectOutcome::PipelinePending;
                 };
                 if let crate::legacy::MeshExec::CornerVs { vertices_per_group: vpg_eff } =
                     p_eff.mesh_exec
