@@ -199,7 +199,13 @@ pub fn run(
     };
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
+        None => {
+            tracing::warn!(
+                blake3 = %hash,
+                "unrecognized retail game executable hash; verify you are on supported retail build 1.0.2.1"
+            );
+            println!("build          unknown ({hash})");
+        }
     }
 
     let shaders_dir = cfg.cache_subdir("shaders")?;

@@ -3485,15 +3485,27 @@ fn share_by_need_for(own: u64, budget: Option<u64>) -> bool {
     budget.is_some_and(|b| b > 0 && b < SHARE_NEED_UNDER && over_share_pct(own, b, SHARE_OVER))
 }
 
+#[inline]
+const fn shares_for_room(own: u64, target: u64, used: u64) -> bool {
+    target > 0 && own > target.saturating_sub(used)
+}
+
 /// Decides whether an alias pool whose own-memory sum is `own` bytes should share on
-/// a card with DXGI `budget` (`02-larpcity #6272` + `278237d48`): true when unconditional
-/// sharing is on, when `may_share_by_need()` and `own > budget * SHARE_OVER / 100`, or on
-/// native Windows when live commit headroom is `< 3 GiB` or `own > 50%` of headroom.
+/// a card with DXGI `budget` (`02-larpcity #6272` + `278237d48` + `A-08` `edf0595d8`):
+/// true when unconditional sharing is on, when `may_share_by_need()` and
+/// `own > budget * SHARE_OVER / 100`, when live VRAM headroom (`target - used`) is
+/// smaller than `own` on an auto-mode GPU, or on native Windows when live commit
+/// headroom is `< 3 GiB` or `own > 50%` of headroom.
 pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> bool {
     if share_pool() {
         return true;
     }
     if may_share_by_need() && share_by_need_for(own, budget) {
+        return true;
+    }
+    if alias_mode_asked().is_none()
+        && figures().is_some_and(|f| shares_for_room(own, f.target(), f.used))
+    {
         return true;
     }
     commit_needs_share_for(alias_mode_asked(), crate::host::on_wine(), own, live_commit_headroom())

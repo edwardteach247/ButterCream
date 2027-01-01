@@ -8777,6 +8777,10 @@ fn buffer_srv(
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
     failure: &mut Option<BufferFailure>,
 ) -> Option<(Kept, u32)> {
+    if address == 0 {
+        null_buffer(buffer_null::NO_COPY);
+        return None;
+    }
     let (read, bytes) = match pre_range {
         Some(range) => range,
         None => srv_shader_range(address, &desc)?,
@@ -9143,6 +9147,10 @@ fn buffer_uav(
     failure: &mut Option<BufferFailure>,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
+    if address == 0 {
+        null_buffer(w::NO_COPY);
+        return None;
+    }
     // W8A-8 (`03-gimzzy efeb417c`): Shaders may write through this UAV; evict any uploaded
     // buffer object here before shadow lookup so writes land on the mirrored copy.
     crate::bufobj::shader_writable(address as usize, len as usize);
