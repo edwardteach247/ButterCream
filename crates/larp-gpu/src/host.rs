@@ -26155,6 +26155,8 @@ impl Host {
                 }
             }
             let copy_upload_val = copy_upload_cmd.as_ref().map(|_| self.alloc_upload_fence());
+            let copy_has_overwrite =
+                copy_upload_cmd.is_some() && copy_textures.iter().any(|h| h.sent_submission() != 0);
             if let Some(upload_val) = copy_upload_val {
                 for h in &copy_textures {
                     h.set_stream_fence(upload_val);
@@ -26186,13 +26188,17 @@ impl Host {
                     |b| std::sync::Arc::as_ptr(b) as usize,
                     |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
                 );
-                self.submit_copy_upload_list_at(
+                self.submit_copy_upload_list_checked(
                     number,
                     upload_val,
                     copy_cmd,
                     bytes,
                     Box::new((unique_copy, hosted_keep)),
+                    copy_has_overwrite,
                 );
+                if copy_has_overwrite {
+                    self.require_upload_fence_local(upload_val);
+                }
                 if !direct_bufs.is_empty() {
                     retire_unique_pooled_uploads(direct_bufs.into_iter());
                 }
@@ -26869,7 +26875,7 @@ impl Host {
                 Box::new((unique_bufs, batch.seen_hosted, batch.compact_copied, batch.shows, batch.ops)),
                 has_overwrite,
             );
-            if !shows_clone.is_empty() {
+            if !shows_clone.is_empty() || has_overwrite {
                 self.require_upload_fence_local(upload_val);
             }
             shows_clone
@@ -27285,7 +27291,7 @@ impl Host {
                         Box::new((unique_bufs, seen_hosted, shows, ops)),
                         has_overwrite,
                     );
-                    if !shows_clone.is_empty() {
+                    if !shows_clone.is_empty() || has_overwrite {
                         self.require_upload_fence_local(upload_val);
                     }
                     shows_clone
