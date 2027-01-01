@@ -2371,6 +2371,9 @@ struct Presenting {
     anchor: Option<Anchor>,
     /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`, `Androtim/MiniXS`).
     mid: Midframe,
+    /// Title texture keys read by the next [`Presenting::run`], drained inside
+    /// `run_inner` and ordered behind in-flight compute under `Host::submitted` (`W37-C01`).
+    reads: Vec<usize>,
 }
 
 /// Packed manual 2x midframe tracking state: `(epoch: 32b, state: 16b, lists: 16b)`
@@ -3031,6 +3034,7 @@ impl Presenting {
             platform_remade: false,
             anchor: None,
             mid: Midframe::new(),
+            reads: Vec::new(),
         })
     }
 
@@ -3151,6 +3155,7 @@ impl Presenting {
         reflex: Option<&mut Presentation<'_>>,
         record: impl FnOnce(&ID3D12GraphicsCommandList),
     ) -> bool {
+        let reads = std::mem::take(&mut self.reads);
         // SAFETY: our fence; `u64::MAX` means device removed — never reuse allocators.
         let finished = unsafe { self.fence.GetCompletedValue() };
         if fence_device_removed(finished) {
@@ -3205,7 +3210,7 @@ impl Presenting {
                     if beside_wait > finished {
                         host.wait_graphics_fence(&self.fence, beside_wait)?;
                     }
-                    host.run_own(&own.list, &self.fence, self.sent + 1, reflex)
+                    host.run_own(&own.list, &self.fence, self.sent + 1, &reads, reflex)
                 }
             })()
         };
@@ -4995,6 +5000,11 @@ pub(crate) fn present_with_descs(
     } else {
         0
     };
+    p.reads.clear();
+    p.reads.push(std::ptr::from_ref(shown) as usize);
+    for plane in over {
+        p.reads.push(std::ptr::from_ref(plane.0) as usize);
+    }
     let mut tables_taken = 0u32;
     let mut tables_full = false;
     let ran = p.run(host, |list| {
@@ -5598,6 +5608,11 @@ fn skodar_hudless(
     }
     let p = side.as_mut()?;
     let mut drawn = false;
+    p.reads.clear();
+    p.reads.push(std::ptr::from_ref(shown) as usize);
+    for plane in over {
+        p.reads.push(std::ptr::from_ref(plane.0) as usize);
+    }
     let ran = p.run(host, |list| {
         // SAFETY: open list; live resources bracketed cleanly back to rest states.
         unsafe {

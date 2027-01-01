@@ -31880,14 +31880,44 @@ impl Host {
         })
     }
 
+    /// Orders the graphics queue behind any in-flight compute submission that
+    /// writes, reads, or brackets one of the title textures in `textures`
+    /// (`W37-C01`, `02-larpcity f28af10d1`). Call while holding `self.submitted`
+    /// before reserving `graphics_turn` so no compute submission slips between
+    /// the check and the frame-generation list.
+    fn behind_compute(&self, submitted: &std::sync::MutexGuard<'_, [u64; 2]>, textures: &[usize]) {
+        if textures.is_empty()
+            || self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        let mut touch = Touch {
+            from: submitted[crate::queues::GRAPHICS],
+            ..Touch::default()
+        };
+        for &key in textures {
+            touch.textures.insert(
+                key,
+                TexUse {
+                    write: 0,
+                    read: 0,
+                    bracket: 1,
+                },
+            );
+        }
+        self.graphics_lists(&touch, 0);
+    }
+
     /// Executes a frame-generation list (`#6189`, `#6864`). Only the final display
     /// list carries the Reflex frame token; tracks graphics retirement and publishes
-    /// `signalled[GRAPHICS]` before dropping `submitted`.
+    /// `signalled[GRAPHICS]` before dropping `submitted`. `reads` lists title
+    /// textures read by the list ([`Host::behind_compute`]).
     pub(crate) fn run_own(
         &self,
         list: &ID3D12GraphicsCommandList,
         fence: &ID3D12Fence,
         value: u64,
+        reads: &[usize],
         reflex: Option<&mut crate::reflex::Presentation<'_>>,
     ) -> windows::core::Result<()> {
         let cmd = list.cast()?;
@@ -31895,7 +31925,7 @@ impl Host {
         if ahead {
             late_threads();
         }
-        self.send_frame(cmd, fence, value, ahead, reflex)
+        self.send_frame(cmd, fence, value, ahead, reads, reflex)
     }
 
     fn send_frame(
@@ -31904,10 +31934,16 @@ impl Host {
         fence: &ID3D12Fence,
         value: u64,
         ahead: bool,
+        reads: &[usize],
         reflex: Option<&mut crate::reflex::Presentation<'_>>,
     ) -> windows::core::Result<()> {
         let graphics = crate::queues::GRAPHICS;
         if !ahead {
+            if !reads.is_empty() {
+                let submitted = self.lock_submitted();
+                self.behind_compute(&submitted, reads);
+                drop(submitted);
+            }
             // SAFETY: private auto-reset event, closed after the wait.
             let event = unsafe { CreateEventW(None, false, false, None) }?;
             // SAFETY: closed list and live caller fence on this graphics queue.
@@ -31938,6 +31974,7 @@ impl Host {
         // `COMPUTE` checks never miss the FG list (`#6189`).
         let pre_start = PreStartGuard::enter();
         let mut submitted = self.lock_submitted();
+        self.behind_compute(&submitted, reads);
         let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
         drop(pre_start);
         submitted[graphics] += 1;

@@ -215,6 +215,7 @@ pub(crate) fn arm_this_thread() {
     // SAFETY: a plain query of the calling thread.
     let thread = unsafe { GetCurrentThreadId() };
     if !set {
+        disarm_registers();
         set_state(slot, NOT_SET);
         if THREADS_NOT_SET.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::debug!(
@@ -264,7 +265,7 @@ fn disarm_registers() {
         c.Dr0 = 0;
         c.Dr1 = 0;
         c.Dr2 = 0;
-        c.Dr6 = 0;
+        c.Dr6 &= !0b111;
         c.Dr7 = clear_watch_dr7(c.Dr7);
         // SAFETY: clears only this thread's hardware debug registers.
         unsafe {

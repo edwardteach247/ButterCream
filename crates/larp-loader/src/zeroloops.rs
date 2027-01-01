@@ -267,10 +267,15 @@ unsafe fn patch(base: usize, size: usize, ranges: &[(usize, usize)]) -> Result<O
     let table_at = infos + found.len() * INFO;
     let block_len = (table_at + found.len() * 2 * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>())
         .next_multiple_of(4096);
-    let block = crate::tls::near_block_above(base, size, block_len)? as usize;
+    let block = crate::tls::near_block_above(base, size, block_len)
+        .or_else(|_| crate::tls::near_block(base, size, block_len))? as usize;
+    // Unsigned 32-bit unwind RVAs count from the lower of `base` and `block`.
+    // When `block < base`, any loop with an owner (chained unwind data relative
+    // to `base`) is left to the exception handler (`W37-B07`, 02-larpcity 4eb16e7c8).
+    let counts_from = base.min(block);
     let mut placed = vec![false; found.len()];
     for (n, f) in found.iter().enumerate() {
-        if owners[n].is_some_and(|o| o.image != base) {
+        if owners[n].is_some_and(|o| o.image != counts_from) {
             continue;
         }
         let Some(code) = stub(f.limit, block + n * STUB, f.end) else {
@@ -282,7 +287,7 @@ unsafe fn patch(base: usize, size: usize, ranges: &[(usize, usize)]) -> Result<O
             std::ptr::copy_nonoverlapping(code.as_ptr(), (block + n * STUB) as *mut u8, code.len())
         };
     }
-    let Some((info_bytes, table)) = unwind_data(base, block, block + infos, &owners, &placed) else {
+    let Some((info_bytes, table)) = unwind_data(counts_from, block, block + infos, &owners, &placed) else {
         bail!("the stubs' unwind data is out of 32-bit reach of the title's");
     };
     let functions = (block + table_at) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
@@ -297,7 +302,7 @@ unsafe fn patch(base: usize, size: usize, ranges: &[(usize, usize)]) -> Result<O
         bail!("VirtualProtect(zero loop stubs) failed: {}", std::io::Error::last_os_error());
     }
     unsafe { FlushInstructionCache(GetCurrentProcess(), block as _, block_len) };
-    if !table.is_empty() && !unsafe { RtlAddFunctionTable(functions, table.len() as u32, base as u64) } {
+    if !table.is_empty() && !unsafe { RtlAddFunctionTable(functions, table.len() as u32, counts_from as u64) } {
         bail!("the stubs' unwind data was refused");
     }
     let _ = STUBS.set(Stubs { block, sites: found.iter().map(|f| f.at).collect() });
