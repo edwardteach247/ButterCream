@@ -539,27 +539,55 @@ impl TrimCooldownState {
         self.streak = 0;
     }
 
+    #[cfg(test)]
     fn try_reset_with_headroom(
         &mut self,
         now_ms: u64,
         figures: Option<crate::cardmem::Figures>,
         required_headroom: u64,
     ) -> bool {
+        self.try_reset_with_headroom_ex(now_ms, figures, required_headroom, false, false)
+    }
+
+    /// Clears cooldown early (after `1 s` debounce) strictly when VRAM is `<= 65%`
+    /// of budget with `required_headroom` to spare, OS commit pressure is `Normal`,
+    /// and no excess trim is pending (`BNT-227`: prevents a transient boot RAM dip
+    /// before `drivercache` trims from locking `trim_streak=4` for `30 s` at `28%` VRAM).
+    fn try_reset_with_headroom_ex(
+        &mut self,
+        now_ms: u64,
+        figures: Option<crate::cardmem::Figures>,
+        required_headroom: u64,
+        commit_normal: bool,
+        trim_excess_zero: bool,
+    ) -> bool {
+        const EARLY_RESET_DEBOUNCE_MS: u64 = 1_000;
+        const EARLY_RESET_MAX_USED_PCT: u64 = 65;
         if self.last_trim_ms == 0 && self.streak == 0 {
-            return false;
-        }
-        if self.is_cooling_down(now_ms) {
             return false;
         }
         let clean = figures.is_some_and(|f| {
             f.budget != 0 && f.used <= f.target().saturating_sub(required_headroom)
         });
-        if clean {
-            self.reset_on_hit();
-            true
-        } else {
-            false
+        if !clean {
+            return false;
         }
+        if self.is_cooling_down(now_ms) {
+            let ts = now_ms & TRIM_TS_MASK;
+            let abundant = figures.is_some_and(|f| {
+                f.budget != 0
+                    && f.used.saturating_mul(100) <= f.budget.saturating_mul(EARLY_RESET_MAX_USED_PCT)
+            });
+            if !commit_normal
+                || !trim_excess_zero
+                || !abundant
+                || ts.saturating_sub(self.last_trim_ms) < EARLY_RESET_DEBOUNCE_MS
+            {
+                return false;
+            }
+        }
+        self.reset_on_hit();
+        true
     }
 }
 
@@ -704,15 +732,40 @@ fn try_reset_trim_cooldown(now_ms: u64, figures: Option<crate::cardmem::Figures>
         small_spare_floor_now(),
     );
     let required_headroom = trim_reset_headroom_bytes(cap_bytes);
+    let commit_normal =
+        crate::commit_pressure::current() == crate::commit_pressure::CommitPressure::Normal;
+    let trim_excess_zero = TRIM_EXCESS.load(Ordering::Acquire) == 0;
     let mut check = unpack_trim_cooldown(raw);
-    if !check.try_reset_with_headroom(now_ms, figures, required_headroom) {
+    let was_cooling = check.is_cooling_down(now_ms);
+    let prev_streak = check.streak;
+    if !check.try_reset_with_headroom_ex(
+        now_ms,
+        figures,
+        required_headroom,
+        commit_normal,
+        trim_excess_zero,
+    ) {
         return;
     }
-    let _ = TRIM_COOLDOWN.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+    let updated = TRIM_COOLDOWN.try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
         let mut st = unpack_trim_cooldown(cur);
-        st.try_reset_with_headroom(now_ms, figures, required_headroom)
-            .then_some(pack_trim_cooldown(st))
+        st.try_reset_with_headroom_ex(
+            now_ms,
+            figures,
+            required_headroom,
+            commit_normal,
+            trim_excess_zero,
+        )
+        .then_some(pack_trim_cooldown(st))
     });
+    if updated.is_ok() && was_cooling && prev_streak >= 2 {
+        tracing::info!(
+            prev_streak,
+            used_mb = figures.map_or(0, |f| f.used >> 20),
+            budget_mb = figures.map_or(0, |f| f.budget >> 20),
+            "texheap: early-reset stuck trim_cooldown under abundant VRAM headroom and Normal commit pressure (BNT-227)"
+        );
+    }
 }
 
 #[inline]
@@ -5731,6 +5784,31 @@ mod tests {
         });
         assert!(st.try_reset_with_headroom(96_500, clean400, cap400_headroom));
         assert_eq!(st, TrimCooldownState::default());
+
+        // BNT-227: transient boot RAM dip can escalate streak=4 at 28% VRAM usage.
+        // Once commit pressure returns to Normal and TRIM_EXCESS == 0, abundant
+        // VRAM headroom (<=65% budget) clears cooldown after 1s debounce, while
+        // tight VRAM (>65%) or active commit/excess pressure keep cooldown armed.
+        let mut stuck = TrimCooldownState::default();
+        stuck.arm(1_000);
+        stuck.arm(2_000);
+        stuck.arm(3_000);
+        stuck.arm(4_000);
+        assert_eq!(stuck.streak, 4);
+        assert!(stuck.is_cooling_down(10_000));
+        let abundant = Some(Figures { budget: 7_131u64 << 20, system: 7_131u64 << 20, used: 2_023u64 << 20 });
+        let mid_busy = Some(Figures { budget: 7_131u64 << 20, system: 7_131u64 << 20, used: 5_000u64 << 20 });
+        // Debounce < 1s stays locked.
+        assert!(!stuck.try_reset_with_headroom_ex(4_999, abundant, TRIM_RESET_HEADROOM_BYTES, true, true));
+        // Non-Normal commit or pending trim excess stays locked.
+        assert!(!stuck.try_reset_with_headroom_ex(5_500, abundant, TRIM_RESET_HEADROOM_BYTES, false, true));
+        assert!(!stuck.try_reset_with_headroom_ex(5_500, abundant, TRIM_RESET_HEADROOM_BYTES, true, false));
+        // >65% VRAM budget stays locked even with Normal commit.
+        assert!(!stuck.try_reset_with_headroom_ex(5_500, mid_busy, TRIM_RESET_HEADROOM_BYTES, true, true));
+        assert_eq!(stuck.streak, 4);
+        // Abundant headroom + Normal commit + zero excess + >=1s clears immediately.
+        assert!(stuck.try_reset_with_headroom_ex(5_000, abundant, TRIM_RESET_HEADROOM_BYTES, true, true));
+        assert_eq!(stuck, TrimCooldownState::default());
 
         // Real `take_spare` hit resets streak and timestamp immediately.
         st.arm(1_000);
