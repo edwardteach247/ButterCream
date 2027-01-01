@@ -52,12 +52,19 @@ fn note_isolated_opus_error(stream: u32, why: &str) {
     }
 }
 
-fn sanitize_pcm_slice(samples: &mut [f32]) {
+/// Zeroes non-finite or violently out-of-range (`|s| > 4.0`, +12 dBFS)
+/// decoded Opus samples (`B-32`), returning `true` if any sample was corrupt
+/// so the caller can reset the decoder state.
+fn sanitize_pcm_slice(samples: &mut [f32]) -> bool {
+    const MAX_ABS: f32 = 4.0;
+    let mut bad = false;
     for s in samples {
-        if !s.is_finite() {
+        if !s.is_finite() || s.abs() > MAX_ABS {
             *s = 0.0;
+            bad = true;
         }
     }
+    bad
 }
 
 /// Processing kinds (`XApuProcessType`).
@@ -1082,7 +1089,9 @@ impl Stream {
                         let first = (command.first_frame as usize).min(decoded);
                         let count = (decoded - first).min(command.frame_count as usize);
                         let slice = &mut self.pcm[first * channels..(first + count) * channels];
-                        sanitize_pcm_slice(slice);
+                        if sanitize_pcm_slice(slice) {
+                            decoder.reset_state();
+                        }
                         converter.input.extend_from_slice(slice);
                         count
                     }
@@ -2002,7 +2011,9 @@ fn process(decoder: &mut Decoder, pcm: &mut Vec<f32>, options: u32, command: &Pr
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
     let kept = &mut pcm[first * channels..(first + frames) * channels];
-    sanitize_pcm_slice(kept);
+    if sanitize_pcm_slice(kept) {
+        decoder.reset_state();
+    }
     let bytes = frames * channels * 4;
     if bytes > 0 {
         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;

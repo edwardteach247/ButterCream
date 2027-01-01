@@ -11143,6 +11143,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             );
         }
     }
+    // Short-circuit self-clone (`A-06`, `BNT-153`): copying a live structure
+    // onto itself with no compaction is a no-op, and avoids `record_copy`'s
+    // staging-OOM branch deleting `dest`.
+    if dest == source && mode != COMPACT && map_read().as_ref().is_some_and(|m| m.get(&source).is_some()) {
+        if let Some(t0) = p78_t0 {
+            P78_RT_PROF.copy_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            P78_RT_PROF.copy_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
     // The compacted size when this copy compacts, read once (the card writes it), and the
     // bytes the copy needs: never block on `buildq::wait_pending` while holding `MAP.read()`.
     enum CompactQuery {
@@ -11326,10 +11336,13 @@ fn record_copy(
                                 "host ray tracing: overlapping structure copy could not allocate staging lease; refused (first 8)"
                             );
                         }
-                        let mut mg = map();
-                        let old = mg.as_mut().and_then(|m| gone(m, dest));
-                        drop(mg);
-                        retire_structure(old);
+                        // Preserve the live structure on a self-copy staging OOM (`A-06`, `BNT-153`).
+                        if source != dest {
+                            let mut mg = map();
+                            let old = mg.as_mut().and_then(|m| gone(m, dest));
+                            drop(mg);
+                            retire_structure(old);
+                        }
                         return false;
                     }
                     map_guard = map();

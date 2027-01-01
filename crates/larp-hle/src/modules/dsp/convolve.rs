@@ -2062,6 +2062,7 @@ impl IrSpectrum {
         let mut h_tiled = AlignedF32Buf::zeroed(tiles * tile_stride);
         let mut nonzero = vec![false; parts];
         let mut max_abs = 0.0f32;
+        let mut sum_sq = 0.0f64;
         for k in 0..blocks {
             let win = &ir[k * fft_size..(k + 1) * fft_size];
             let base = k * stride;
@@ -2087,9 +2088,20 @@ impl IrSpectrum {
                 h_tiled[dst + off] = fr;
                 h_tiled[dst + 8 + off] = fi;
                 max_abs = max_abs.max(fr.abs()).max(fi_raw.abs());
+                sum_sq += f64::from(fr) * f64::from(fr) + f64::from(fi_raw) * f64::from(fi_raw);
                 any |= fr.abs() > SILENT_IR_BYPASS_EPS || fi_raw.abs() > SILENT_IR_BYPASS_EPS;
             }
             nonzero[k] = any;
+        }
+        // Reject finite freelist/uninitialized IR garbage whose RMS exceeds 16.0 (`B-32`).
+        let total_coeffs = (blocks * fft_size) as f64;
+        if total_coeffs > 0.0 && (sum_sq / total_coeffs) > 16.0 * 16.0 {
+            tracing::warn!(
+                rms = (sum_sq / total_coeffs).sqrt(),
+                blocks,
+                "audio DSP: impulse response RMS exceeds 16.0; rejecting corrupt IR"
+            );
+            return None;
         }
         let silent = max_abs <= SILENT_IR_BYPASS_EPS;
         let mut pins = Vec::new();

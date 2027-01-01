@@ -195,9 +195,36 @@ pub fn emit_bolt_pe(
     pe[exc_dir..exc_dir + 4].copy_from_slice(&pdata2_va.to_le_bytes());
     pe[exc_dir + 4..exc_dir + 8].copy_from_slice(&(pdata2_bytes.len() as u32).to_le_bytes());
 
-    // Append provenance trailer at EOF (outside all PE sections).
+    // Append provenance trailer at EOF (outside all PE sections), then compute
+    // the standard Win32 PE `OptionalHeader.CheckSum` over the final image (`C-09`).
     pe.extend_from_slice(&provenance.to_bytes());
+    let checksum_off = opt + layout::OPT_CHECKSUM;
+    let checksum = pe_checksum(&pe, checksum_off);
+    pe[checksum_off..checksum_off + 4].copy_from_slice(&checksum.to_le_bytes());
     Ok(pe)
+}
+
+/// Computes the standard Win32 PE `OptionalHeader.CheckSum` (equivalent to
+/// `CheckSumMappedFile`): 16-bit one's-complement sum over the file with the
+/// 4-byte checksum field treated as zero, plus the total file length.
+fn pe_checksum(pe: &[u8], checksum_off: usize) -> u32 {
+    let mut sum: u64 = 0;
+    let mut i = 0;
+    while i < pe.len() {
+        if i == checksum_off {
+            i += 4;
+            continue;
+        }
+        let lo = pe[i] as u64;
+        let hi = if i + 1 < pe.len() { pe[i + 1] as u64 } else { 0 };
+        sum += lo | (hi << 8);
+        sum = (sum & 0xFFFF) + (sum >> 16);
+        i += 2;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    (sum as u32).wrapping_add(pe.len() as u32)
 }
 
 /// Verifies structural invariants of an emitted BOLT PE32+ image:

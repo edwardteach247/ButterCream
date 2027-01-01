@@ -958,7 +958,13 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         let host_color = crate::dlss::input_resource(list, named[0]);
         let host_depth = crate::dlss::input_resource(list, named[1]);
         let host_motion = crate::dlss::input_resource(list, named[2]);
-        let host_exposure = crate::dlss::input_resource(list, named[EXPOSURE]);
+        // Skip exposure lookup when `FFX_AUTO_EXPOSURE` is forced (`WL30-A04a`),
+        // mirroring `BNT-108` (`946b169f`).
+        let host_exposure = if ctx.flags & FFX_AUTO_EXPOSURE != 0 {
+            None
+        } else {
+            crate::dlss::input_resource(list, named[EXPOSURE])
+        };
         let host_output = crate::dlss::output_resource(list, named[OUTPUT]);
         let desired_flags = init_flags(ctx.flags, host_exposure.is_some());
         let render_size = Size {
