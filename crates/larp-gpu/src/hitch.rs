@@ -421,6 +421,7 @@ pub enum DstoragePhase {
 
 static DSTORAGE_PHASE_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static DSTORAGE_MAX_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static DSTORAGE_MAX_READ_US: AtomicU64 = AtomicU64::new(0);
 static DSTORAGE_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static DSTORAGE_DEPTH: AtomicU64 = AtomicU64::new(0);
 static DSTORAGE_PEAK_DEPTH: AtomicU64 = AtomicU64::new(0);
@@ -440,6 +441,9 @@ pub fn record_dstorage_phase(phase: DstoragePhase, us: u64) {
         return;
     }
     DSTORAGE_PHASE_US[phase as usize].fetch_add(us, Relaxed);
+    if matches!(phase, DstoragePhase::Read) {
+        DSTORAGE_MAX_READ_US.fetch_max(us, Relaxed);
+    }
 }
 
 /// Records current DirectStorage queue depth and updates per-frame peak depth (`WL-E7`).
@@ -561,16 +565,23 @@ pub fn last_frame_work() -> (u64, u64, u64, u64) {
 #[inline(never)]
 fn format_dstorage_breakdown(
     phases: [u64; 4],
+    max_read_us: u64,
     max_wait_us: u64,
     peak_depth: u64,
     refusals: u64,
 ) -> Option<String> {
-    if phases == [0; 4] && max_wait_us == 0 && peak_depth == 0 && refusals == 0 {
+    if phases == [0; 4]
+        && max_read_us == 0
+        && max_wait_us == 0
+        && peak_depth == 0
+        && refusals == 0
+    {
         return None;
     }
     Some(format!(
-        " ds=[read={:.1}ms,decode={:.1}ms,write={:.1}ms,mips={:.1}ms,max_w={:.1}ms,depth={peak_depth},refuse={refusals}]",
+        " ds=[read={:.1}ms,max_r={:.1}ms,decode={:.1}ms,write={:.1}ms,mips={:.1}ms,max_w={:.1}ms,depth={peak_depth},refuse={refusals}]",
         phases[DstoragePhase::Read as usize] as f64 / 1000.0,
+        max_read_us as f64 / 1000.0,
         phases[DstoragePhase::Decode as usize] as f64 / 1000.0,
         phases[DstoragePhase::Write as usize] as f64 / 1000.0,
         phases[DstoragePhase::MipsLanded as usize] as f64 / 1000.0,
@@ -778,6 +789,7 @@ fn frame_end_diag(
         DSTORAGE_PHASE_US[2].swap(0, Relaxed),
         DSTORAGE_PHASE_US[3].swap(0, Relaxed),
     ];
+    let ds_max_read = DSTORAGE_MAX_READ_US.swap(0, Relaxed);
     let ds_max_wait = DSTORAGE_MAX_WAIT_US.swap(0, Relaxed);
     let ds_refusals = DSTORAGE_REFUSALS.swap(0, Relaxed);
     let ds_peak_depth = DSTORAGE_PEAK_DEPTH.swap(DSTORAGE_DEPTH.load(Relaxed), Relaxed);
@@ -873,8 +885,9 @@ fn frame_end_diag(
             .join(",")
     };
 
-    let ds_note = format_dstorage_breakdown(ds_phases, ds_max_wait, ds_peak_depth, ds_refusals)
-        .unwrap_or_default();
+    let ds_note =
+        format_dstorage_breakdown(ds_phases, ds_max_read, ds_max_wait, ds_peak_depth, ds_refusals)
+            .unwrap_or_default();
     let split_note = format_split_note(
         extras[Extra::PrepSend as usize],
         extras[Extra::FgLock as usize],
@@ -1057,10 +1070,11 @@ mod tests {
 
     #[test]
     fn dstorage_breakdown_formats_non_zero_metrics_only() {
-        assert_eq!(format_dstorage_breakdown([0; 4], 0, 0, 0), None);
-        let s = format_dstorage_breakdown([1500, 2500, 500, 3000], 4000, 7, 2)
+        assert_eq!(format_dstorage_breakdown([0; 4], 0, 0, 0, 0), None);
+        let s = format_dstorage_breakdown([1500, 2500, 500, 3000], 1200, 4000, 7, 2)
             .expect("non-empty breakdown");
         assert!(s.contains("read=1.5ms"));
+        assert!(s.contains("max_r=1.2ms"));
         assert!(s.contains("decode=2.5ms"));
         assert!(s.contains("write=0.5ms"));
         assert!(s.contains("mips=3.0ms"));

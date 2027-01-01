@@ -44,6 +44,57 @@ const PIPELINE_CHUNK: usize = 512 * 1024;
 /// IRPs while keeping `PIPELINE_CHUNK` (`512 KiB`) for `reg_bounce` registered slabs.
 const DIRECT_IO_CHUNK: usize = 4 * 1024 * 1024;
 const MAX_BATCH_SQES: usize = 64;
+/// Global concurrent IoRing SQE pacing target across all dstorage worker threads
+/// (BNT-218): keeps 6–8 worker streaming bursts near NVMe QD64 instead of flooding
+/// Intel VMD (`iaStorVD`) with `8 * 64 = 512` simultaneous read SQEs. Always grants
+/// at least 1 SQE per round so forward progress cannot stall or deadlock.
+const MAX_GLOBAL_SQES: usize = 64;
+static GLOBAL_SQES_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+struct SqeBudgetGuard {
+    n: usize,
+}
+
+impl SqeBudgetGuard {
+    #[inline]
+    fn acquire(want: usize) -> Self {
+        let cap = want.clamp(1, MAX_BATCH_SQES);
+        loop {
+            let cur = GLOBAL_SQES_INFLIGHT.load(Ordering::Acquire);
+            let avail = MAX_GLOBAL_SQES.saturating_sub(cur);
+            let grant = avail.max(1).min(cap);
+            if GLOBAL_SQES_INFLIGHT
+                .compare_exchange_weak(cur, cur + grant, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Self { n: grant };
+            }
+        }
+    }
+
+    #[inline]
+    fn slots(&self) -> usize {
+        self.n
+    }
+
+    #[inline]
+    fn shrink_to(&mut self, used: usize) {
+        if used < self.n {
+            let release = self.n - used;
+            self.n = used;
+            GLOBAL_SQES_INFLIGHT.fetch_sub(release, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for SqeBudgetGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.n > 0 {
+            GLOBAL_SQES_INFLIGHT.fetch_sub(self.n, Ordering::Release);
+        }
+    }
+}
 const RING_ENTRIES: u32 = 128;
 const UNBUF_SLAB_ALIGN: usize = 4096;
 const UNBUF_SLAB_COUNT: usize = 8;
@@ -1048,10 +1099,12 @@ fn read_on_ring(
     let max_chunk = if use_reg_buf { PIPELINE_CHUNK } else { DIRECT_IO_CHUNK };
     let mut done = 0usize;
     while done < out.len() {
+        let mut sqe_guard = SqeBudgetGuard::acquire(MAX_BATCH_SQES);
+        let round_cap = sqe_guard.slots();
         let mut batch_chunks: [(usize, usize); MAX_BATCH_SQES] = [(0, 0); MAX_BATCH_SQES];
         let mut count = 0usize;
         let mut cursor = done;
-        while cursor < out.len() && count < MAX_BATCH_SQES {
+        while cursor < out.len() && count < round_cap {
             let chunk_len = (out.len() - cursor).min(max_chunk);
             let buf_ref = if use_reg_buf {
                 // `IORING_REGISTERED_BUFFER { BufferIndex: 0, Offset: cursor as u32 }`
@@ -1094,6 +1147,7 @@ fn read_on_ring(
             count += 1;
         }
 
+        sqe_guard.shrink_to(count);
         let _io_guard = super::shield::DiskIoGuard::enter();
         let mut submitted = 0u32;
         // SAFETY: wait for all `count` queued operations before returning so `out` stays valid.
@@ -1310,7 +1364,9 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
         let mut used_reg_buf_round = false;
         let mut used_unbuf_slab_round = false;
 
-        // Pack up to MAX_BATCH_SQES (64) concurrent read SQEs across ALL pending ops!
+        // Pack up to the global-budgeted SQE cap (bounded near QD64 across all workers; BNT-218).
+        let mut sqe_guard = SqeBudgetGuard::acquire(MAX_BATCH_SQES);
+        let round_cap = sqe_guard.slots();
         'pack: for (op_idx, op) in ops.iter_mut().enumerate() {
             if eof[op_idx] || need_fallback[op_idx] || op.err.is_some() || op.done >= op.out.len() {
                 continue;
@@ -1318,7 +1374,7 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
             let (file_ref, _) = file_refs[op_idx];
             let mut cursor = op.done;
             while cursor < op.out.len() {
-                if sqe_count >= MAX_BATCH_SQES {
+                if sqe_count >= round_cap {
                     break 'pack;
                 }
                 let remaining = op.out.len() - cursor;
@@ -1414,6 +1470,7 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
             continue;
         }
 
+        sqe_guard.shrink_to(sqe_count);
         let _io_guard = super::shield::DiskIoGuard::enter();
         let mut submitted = 0u32;
         // SAFETY: submit ALL `sqe_count` reads concurrently in ONE kernel transition and wait for all CQEs.
@@ -1866,5 +1923,28 @@ mod tests {
 
         drop(f);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn sqe_budget_caps_concurrent_bursts_and_always_makes_progress() {
+        let before = GLOBAL_SQES_INFLIGHT.load(Ordering::Acquire);
+        {
+            let mut g1 = SqeBudgetGuard::acquire(MAX_BATCH_SQES);
+            assert!(g1.slots() <= MAX_GLOBAL_SQES);
+            assert!(g1.slots() >= 1);
+            // Shrink releases unused slots immediately.
+            let old = g1.slots();
+            g1.shrink_to(old.min(4));
+            assert_eq!(g1.slots(), old.min(4));
+            // Acquire remaining budget, then verify saturation still grants >= 1.
+            let mut g2 = SqeBudgetGuard::acquire(MAX_BATCH_SQES);
+            assert!(g2.slots() >= 1);
+            let mut g3 = SqeBudgetGuard::acquire(MAX_BATCH_SQES);
+            assert_eq!(g3.slots(), 1, "saturated budget must still grant 1 SQE for forward progress");
+            g3.shrink_to(0);
+            assert_eq!(g3.slots(), 0);
+            drop(g2);
+        }
+        assert_eq!(GLOBAL_SQES_INFLIGHT.load(Ordering::Acquire), before);
     }
 }
