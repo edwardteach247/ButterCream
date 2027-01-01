@@ -3049,10 +3049,108 @@ fn drain_feed_lanes_for_test() -> (Vec<(u64, Queued)>, Vec<usize>, u8) {
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
-/// up (said once).
+/// up (said once). An announced range is kept for a later flip ([`missed`]);
+/// without its first fill the heap is not fed.
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
+}
+
+/// Announced ranges `[from, to)` there was no upload memory for, until they
+/// are announced again ([`announce_missed`]).
+static MISSED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Whether [`MISSED`] has any: asked with no lock.
+static ANY_MISSED: AtomicBool = AtomicBool::new(false);
+
+/// Keeps `ranges`, whose bytes did not go up. The title announces most of the
+/// heap once (a material's constants, an object's records), so the card would
+/// hold the old bytes until the title loads the object anew.
+fn missed(ranges: impl IntoIterator<Item = (usize, usize)>) {
+    let mut kept = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+    kept.extend(ranges);
+    // With no flip for long, the same ranges are not kept over and over.
+    if kept.len() >= 4096 && kept.len().is_power_of_two() {
+        *kept = crate::shadow::joined(std::mem::take(&mut *kept));
+    }
+    ANY_MISSED.store(!kept.is_empty(), Ordering::Release);
+}
+
+/// How many tries that find no upload memory a flip makes, here and for the
+/// streamed buffers (`crate::pieces::fill_late`). Each may ask the host for new
+/// memory, so not everything is tried while there is none; and what fits the
+/// memory already there is not kept back by one thing that does not.
+pub(crate) const FAILS_A_FLIP: usize = 2;
+
+/// Where in the heap the next flip begins with [`MISSED`]: behind the last
+/// range tried that found no upload memory.
+static MISSED_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Announces the ranges of [`MISSED`] again, up to the [`FAILS_A_FLIP`]th there
+/// is no upload memory for. Their bytes are taken as they are now, which are
+/// never older than those missed; what the title is writing there now it
+/// announces itself afterwards.
+fn announce_missed() {
+    if !ANY_MISSED.load(Ordering::Acquire) || !on() {
+        return;
+    }
+    let stop = META.range[1].load(Ordering::Acquire) as usize;
+    if stop == 0 {
+        return;
+    }
+    let start = META.range[0].load(Ordering::Relaxed) as usize;
+    let direct = META.direct_ptr.load(Ordering::Relaxed);
+    let ranges = {
+        let mut kept = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+        ANY_MISSED.store(false, Ordering::Release);
+        crate::shadow::joined(std::mem::take(&mut *kept))
+    };
+    if ranges.is_empty() {
+        return;
+    }
+    let mut next = MISSED_NEXT.load(Ordering::Relaxed);
+    let mut partial_misses = Vec::new();
+    let rest = tried_again(ranges, &mut next, |from, to| {
+        let Some(len) = to.checked_sub(from).filter(|&n| n > 0) else {
+            return true;
+        };
+        match written_fallback_with_diff(from, to, len, start, stop, direct, Event::Flip, None, None) {
+            None => true,
+            Some(tail) => {
+                partial_misses.push(tail);
+                false
+            }
+        }
+    });
+    MISSED_NEXT.store(next, Ordering::Relaxed);
+    if !partial_misses.is_empty() || !rest.is_empty() {
+        missed(partial_misses.into_iter().chain(rest));
+    }
+}
+
+/// Has `goes` try `ranges`, in the order of their addresses and none meeting
+/// another, from the first at or past `next` on and round to it, until
+/// [`FAILS_A_FLIP`] of them found no upload memory (false). `next` is then
+/// behind the last of these, so none is tried twice before each of the others
+/// was. Returns those not tried.
+fn tried_again(
+    mut ranges: Vec<(usize, usize)>,
+    next: &mut usize,
+    mut goes: impl FnMut(usize, usize) -> bool,
+) -> Vec<(usize, usize)> {
+    let first = ranges.partition_point(|&(from, _)| from < *next);
+    ranges.rotate_left(first);
+    let (mut tried, mut fails) = (0, 0);
+    for &(from, to) in &ranges {
+        if fails == FAILS_A_FLIP {
+            break;
+        }
+        tried += 1;
+        if !goes(from, to) {
+            fails += 1;
+            *next = to;
+        }
+    }
+    ranges.split_off(tried)
 }
 
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
@@ -3788,7 +3886,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
             drop(epoch);
         }
-        written_fallback_with_diff(
+        if let Some(miss) = written_fallback_with_diff(
             address,
             end,
             len,
@@ -3798,7 +3896,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             event,
             Some(guard),
             Some(plan),
-        );
+        ) {
+            missed([miss]);
+        }
         return;
     }
     lasting_diff::invalidate_overlap(from, to);
@@ -5502,7 +5602,9 @@ mod lasting_diff {
 #[cold]
 #[inline(never)]
 fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: usize, direct: usize, event: Event) {
-    written_fallback_with_diff(address, end, len, start, stop, direct, event, None, None);
+    if let Some(miss) = written_fallback_with_diff(address, end, len, start, stop, direct, event, None, None) {
+        missed([miss]);
+    }
 }
 
 #[cold]
@@ -5518,7 +5620,7 @@ fn written_fallback_with_diff(
     event: Event,
     mut lasting_guard: Option<std::sync::MutexGuard<'static, ()>>,
     mut pending_diff: Option<lasting_diff::DiffPlan>,
-) {
+) -> Option<(usize, usize)> {
     let has_direct = direct != 0;
     if pending_diff.is_none()
         && !has_direct
@@ -5534,7 +5636,7 @@ fn written_fallback_with_diff(
         {
             if plan.spans.is_empty() {
                 lasting_diff::commit_plan(plan);
-                return;
+                return None;
             }
             lasting_guard = Some(guard);
             pending_diff = Some(plan);
@@ -5628,7 +5730,7 @@ fn written_fallback_with_diff(
                     lasting_diff::invalidate_overlap(lfrom, lto);
                 }
                 drop(made.take());
-                return;
+                return None;
             }
         }
         let mut feed = feed();
@@ -5651,7 +5753,7 @@ fn written_fallback_with_diff(
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
-            return;
+            return None;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         if pending_diff.is_none() && from < to {
@@ -5806,7 +5908,7 @@ fn written_fallback_with_diff(
                 }
             }
             drop(lasting_guard);
-            return;
+            return None;
         };
         match want.make() {
             Some(m) => made = Some(m),
@@ -5816,7 +5918,12 @@ fn written_fallback_with_diff(
                     restore_unused_fallback_fences(&mut guard, fallback_mask);
                 }
                 no_upload_memory();
-                return;
+                let (mfrom, mto) = if stop != 0 {
+                    (a.max(start), end.min(stop))
+                } else {
+                    (a, end)
+                };
+                return (mfrom < mto).then_some((mfrom, mto));
             }
         }
         at = a;
@@ -5963,11 +6070,15 @@ pub fn regions(named: &[Region]) {
 }
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
-/// calls): with the check, title memory is compared with what went up, the
+/// calls): what found no upload memory since the last one is tried again,
+/// here and for the streamed buffers (`crate::pieces::fill_late`).
+/// With the check, title memory is compared with what went up, the
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
     flush_wc();
+    announce_missed();
+    crate::pieces::fill_late();
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
@@ -8841,5 +8952,74 @@ mod tests {
         assert!(after.whole_fh_bytes >= before.whole_fh_bytes + 65536);
         assert!(after.dirty_range_bytes >= before.dirty_range_bytes + 184 + 92 + 4096 + 65536);
         assert!(after.clwb_sfences >= before.clwb_sfences + 1);
+    }
+
+    /// As long as nothing goes, each range is tried once before any is tried
+    /// again; and a small one among big ones goes in as many flips at most.
+    #[test]
+    fn every_missed_range_gets_its_turn() {
+        for n in 1..12usize {
+            let turns = n.div_ceil(FAILS_A_FLIP);
+            let ranges: Vec<_> = (0..n).map(|i| (10 * i, 10 * i + 5)).collect();
+            for next in 0..10 * n + 1 {
+                let (mut at, mut tried) = (next, Vec::new());
+                for flip in 1..=turns {
+                    let before = tried.len();
+                    let rest = tried_again(ranges.clone(), &mut at, |from, _| {
+                        tried.push(from);
+                        false
+                    });
+                    let now = tried.len() - before;
+                    assert_eq!(
+                        (now, rest.len()),
+                        (n.min(FAILS_A_FLIP), n - now),
+                        "flip {flip}: bounded, and none is lost"
+                    );
+                }
+                let mut once = tried[..n].to_vec();
+                once.sort_unstable();
+                assert_eq!(
+                    once,
+                    ranges.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    "{n} ranges from {next}: {tried:?}"
+                );
+            }
+            for small in 0..n {
+                let (mut at, mut left, mut flips) = (0, ranges.clone(), 0);
+                while left.contains(&ranges[small]) {
+                    let mut kept = Vec::new();
+                    let rest = tried_again(left, &mut at, |from, to| {
+                        let goes = from == ranges[small].0;
+                        if !goes {
+                            kept.push((from, to));
+                        }
+                        goes
+                    });
+                    kept.extend(rest);
+                    left = crate::shadow::joined(kept);
+                    flips += 1;
+                    assert!(flips <= turns, "{small} of {n} waits past flip {flips}");
+                }
+                assert_eq!(left.len(), n - 1);
+            }
+        }
+        // With upload memory there is no limit.
+        let rest = tried_again((0..99).map(|i| (10 * i, 10 * i + 5)).collect(), &mut 0, |_, _| true);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn missed_queue_coalesces_and_sets_any_flag() {
+        let _ = MISSED.lock().unwrap_or_else(|e| e.into_inner()).drain(..);
+        ANY_MISSED.store(false, Ordering::Release);
+        missed([(0x3000, 0x4000), (0x1000, 0x2000), (0x2000, 0x3000)]);
+        assert!(ANY_MISSED.load(Ordering::Acquire));
+        let drained = {
+            let mut kept = MISSED.lock().unwrap_or_else(|e| e.into_inner());
+            ANY_MISSED.store(false, Ordering::Release);
+            crate::shadow::joined(std::mem::take(&mut *kept))
+        };
+        assert_eq!(drained, vec![(0x1000, 0x4000)]);
+        assert!(!ANY_MISSED.load(Ordering::Acquire));
     }
 }

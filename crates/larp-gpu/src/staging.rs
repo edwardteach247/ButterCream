@@ -1080,10 +1080,20 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
+/// While set, the host has no upload memory for new upload buffers.
+/// (Set only in an isolated test.)
+#[cfg(test)]
+pub(crate) static NONE_LEFT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
+        #[cfg(test)]
+        if NONE_LEFT.load(Relaxed) {
+            return None;
+        }
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
         // Clean-room bounded backpressure check executed OUTSIDE any user lock.
@@ -1248,6 +1258,10 @@ impl PinnedStaging {
             return None;
         }
         if self.buffer.is_none() {
+            #[cfg(test)]
+            if NONE_LEFT.load(Relaxed) {
+                return None;
+            }
             let host = host()?;
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, self.ring.cap)?;
             let label = self.name;
