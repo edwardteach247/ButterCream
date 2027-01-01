@@ -18,7 +18,7 @@
 //! - [`wl_s06`]: `[CLEAN-ROOM ONLY]` derived directly from retail `1.0.2.1` machine code
 //! - [`wl_a05`]: `09-darner 602a3fa7` `engine/cutscene_question.rs` (`GPL-3.0-or-later`)
 //! - [`gi_ultra_mirror_cells`]: `09-darner 171b59a8` `engine/small.rs` (`GPL-3.0-or-later`, `WL-A04`)
-//! - [`veh_gone`]: `02-larpcity 3a4cf54bd` (`#1633`, `GPL-3.0-or-later`)
+//! - [`veh_gone`]: `02-larpcity 3a4cf54bd` (`#1633`) + `8644d7615` (`#1671`, `GPL-3.0-or-later`, read-only)
 
 
 /// `A-01` `save_wait`: replaces retail's frame-counted buffer deadline
@@ -270,9 +270,11 @@ pub mod gi_ultra_mirror_cells {
     pub const FIXED_CELL_WIDTH: u32 = 16;
 }
 
-/// `02-larpcity 3a4cf54bd` (`#1633`, `GPL-3.0-or-later`): 16 verified gone-object
-/// (`7`) and stand-in (`9`) `<64 KiB` null-read VEH sites, strictly sorted
-/// ascending by `at` for lock-free binary search in `larp-loader::script_guard`.
+/// `02-larpcity 3a4cf54bd` (`#1633`) + `8644d7615` (`#1671`, `GPL-3.0-or-later`):
+/// 27 verified read-only gone-object (`18`: 7 original + 10 audio-mix effect +
+/// 1 late-helper) and stand-in (`9`) `<64 KiB` null-read VEH sites, strictly
+/// sorted ascending by `at` for lock-free binary search in
+/// `larp-loader::script_guard`. List writes from `#1671` are strictly omitted.
 pub mod veh_gone {
     /// Static read-only stand-in buffer substituted for `rax` on a null-read retry.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,9 +321,36 @@ pub mod veh_gone {
         0x0131_AB2A,
         &[0x48, 0x8B, 0xAC, 0x24, 0x88, 0x00, 0x00, 0x00, 0xFF, 0xC7, 0xE9],
     );
+    /// `inc rdi; cmp rdi, 0x24; jne -0x16` (shared by two 36-effect audio mix loops).
+    const NEXT_EFFECT: &[u8] = &[0x48, 0xFF, 0xC7, 0x48, 0x83, 0xFF, 0x24, 0x75, 0xEA];
+    /// `nop; add rsp, 0x90` (shared epilogue for empty audio-mix effect commands).
+    const COMMAND_DONE: (usize, &[u8]) = (
+        0x04EE_E5CE,
+        &[0x90, 0x48, 0x81, 0xC4, 0x90, 0x00, 0x00, 0x00],
+    );
 
-    /// All 7 verified gone-object skip sites (`02-larpcity #1633`), strictly sorted by `at`.
+    const fn effect(
+        at: usize,
+        code: &'static [u8],
+        reads: &'static [usize],
+        end: usize,
+        end_code: &'static [u8],
+    ) -> GoneObjectRow {
+        GoneObjectRow { at, code, reads, end, end_code, or_else: None }
+    }
+
+    /// All 18 verified read-only gone-object skip sites (`02-larpcity #1633` +
+    /// `#1671`), strictly sorted ascending by `at`.
     pub const GONE_OBJECT_SITES: &[GoneObjectRow] = &[
+        // Audio-mix effect teardown race (`#1671`): empty slot before clearing vtable
+        // (`call [rax+0x20]` -> `mov qword ptr [rsi+rdi*8+0x508], 0`).
+        effect(
+            0x0007_ACF6,
+            &[0xFF, 0x50, 0x20],
+            &[0x20],
+            0x0007_AD3D,
+            &[0x48, 0xC7, 0x84, 0xFE, 0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ),
         // GC mark-object null/tagged cell header (`mov rbx, [rax+8]`).
         GoneObjectRow {
             at: 0x006E_03DB,
@@ -370,6 +399,43 @@ pub mod veh_gone {
             end_code: NEXT_FIXED.1,
             or_else: None,
         },
+        // Late helper arriving after shared physics work ended (`#1671`):
+        // `mov eax, [rdi+0x170]` -> exit `0x04BA_E5FF` (`mov eax, [rip+0x225a527]`).
+        // The following `mov rcx, gs:[0x58]` is rewritten by `tls.rs` and excluded.
+        GoneObjectRow {
+            at: 0x04BA_E4FB,
+            code: &[0x8B, 0x87, 0x70, 0x01, 0x00, 0x00],
+            reads: &[0x0170],
+            end: 0x04BA_E5FF,
+            end_code: &[0x8B, 0x05, 0x27, 0xA5, 0x25, 0x02],
+            or_else: None,
+        },
+        // Audio-mix effect notify all done (`#1671`): `call [rax+0x18]`.
+        effect(0x04E5_978C, &[0xFF, 0x50, 0x18], &[0x18], 0x04E5_977B, NEXT_EFFECT),
+        // Audio-mix effect completion poll (`#1671`): `mov rax, [rax+0x40]`.
+        effect(0x04E5_984B, &[0x48, 0x8B, 0x40, 0x40], &[0x40], 0x04E5_983D, NEXT_EFFECT),
+        // Audio-mix step caller query (`#1671`): `mov rax, [rax+0x48]`.
+        effect(
+            0x04E5_9AE4,
+            &[0x48, 0x8B, 0x40, 0x48],
+            &[0x48],
+            0x04E5_9AA0,
+            &[0x49, 0xFF, 0xC6, 0x49, 0x83, 0xFE, 0x24, 0x74, 0x61],
+        ),
+        // Audio-mix step leaf query (`#1671`): `mov rax, [rax+0x50]`.
+        effect(
+            0x04E5_9BCA,
+            &[0x48, 0x8B, 0x40, 0x50],
+            &[0x50],
+            0x04E5_9B3F,
+            &[0xC3, 0x8B, 0x96, 0xF8, 0x07, 0x00, 0x00],
+        ),
+        // Audio-mix effect command dispatch (`#1671`): `[rax+0x28|0x30|0x38]`.
+        effect(0x04EE_E4EC, &[0x48, 0x8B, 0x40, 0x28], &[0x28], COMMAND_DONE.0, COMMAND_DONE.1),
+        effect(0x04EE_E543, &[0x48, 0x8B, 0x40, 0x30], &[0x30], COMMAND_DONE.0, COMMAND_DONE.1),
+        effect(0x04EE_E65A, &[0x48, 0x8B, 0x40, 0x28], &[0x28], COMMAND_DONE.0, COMMAND_DONE.1),
+        effect(0x04EE_E682, &[0x48, 0x8B, 0x40, 0x30], &[0x30], COMMAND_DONE.0, COMMAND_DONE.1),
+        effect(0x04EE_E6ED, &[0x48, 0x8B, 0x40, 0x38], &[0x38], COMMAND_DONE.0, COMMAND_DONE.1),
         // Fast-body CCD pair body A missing (`cmp byte ptr [rdx+0x156], 3`).
         GoneObjectRow {
             at: 0x051C_3516,
@@ -752,7 +818,7 @@ mod tests {
 
     #[test]
     fn veh_gone_tables_are_sorted_unique_bounded_and_disjoint_from_w22_b2() {
-        assert_eq!(veh_gone::GONE_OBJECT_SITES.len(), 7);
+        assert_eq!(veh_gone::GONE_OBJECT_SITES.len(), 18);
         assert_eq!(veh_gone::STAND_IN_READ_SITES.len(), 9);
         assert_eq!(w22_b2::EMPTY_READ_SITES.len(), 49);
         assert_eq!(w22_b2::EMPTY_SEARCH_SITES.len(), 5);
@@ -775,6 +841,8 @@ mod tests {
             assert!(all_rvas.insert(row.at), "overlap on GONE_OBJECT_SITES rva {:#x}", row.at);
             assert!(!row.code.is_empty() && row.code.len() <= 32);
             assert!(!row.end_code.is_empty() && row.end_code.len() <= 32);
+            assert!(!row.code.windows(3).any(|w| w == [0x65, 0x48, 0x8B]), "TLS rewrite bytes in code {:#x}", row.at);
+            assert!(!row.end_code.windows(3).any(|w| w == [0x65, 0x48, 0x8B]), "TLS rewrite bytes in end_code {:#x}", row.at);
             assert!(!row.reads.is_empty());
             assert!(row.reads.iter().all(|&a| a < 0x1_0000));
             if let Some((_, alt_code)) = row.or_else {
@@ -789,7 +857,7 @@ mod tests {
                 assert!(row.field + 16 <= veh_gone::STAND_IN_ZEROS_BYTES);
             }
         }
-        assert_eq!(all_rvas.len(), 49 + 5 + 7 + 9);
+        assert_eq!(all_rvas.len(), 49 + 5 + 18 + 9);
     }
 
     #[test]

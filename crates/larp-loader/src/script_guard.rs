@@ -808,7 +808,7 @@ mod tests {
 
         assert_eq!(EMPTY_SITES.len(), 49);
         assert_eq!(EMPTY_SEARCH_SITES.len(), 5);
-        assert_eq!(GONE_OBJECT_SITES.len(), 7);
+        assert_eq!(GONE_OBJECT_SITES.len(), 18);
         assert_eq!(STAND_IN_READ_SITES.len(), 9);
 
         for pair in EMPTY_SITES.windows(2) {
@@ -846,7 +846,63 @@ mod tests {
             assert_eq!(i.memory_base(), Register::RAX, "stand-in {:#x} must read through rax", v.at);
             assert_eq!(i.memory_displacement64() as usize, v.field, "stand-in {:#x} field mismatch", v.at);
         }
-        assert_eq!(all.len(), 49 + 5 + 7 + 9);
+        assert_eq!(all.len(), 49 + 5 + 18 + 9);
+    }
+
+    #[test]
+    fn audio_effect_and_late_helper_gone_sites_route_reads_and_reject_writes() {
+        use iced_x86::{Decoder, DecoderOptions};
+
+        const W37_C10_RVAS: [usize; 11] = [
+            0x0007_ACF6, 0x04BA_E4FB, 0x04E5_978C, 0x04E5_984B, 0x04E5_9AE4, 0x04E5_9BCA,
+            0x04EE_E4EC, 0x04EE_E543, 0x04EE_E65A, 0x04EE_E682, 0x04EE_E6ED,
+        ];
+        // Synthetic contiguous buffer mapping each site and continuation locally.
+        for rva in W37_C10_RVAS {
+            let row = GONE_OBJECT_SITES
+                .iter()
+                .find(|g| g.at == rva)
+                .expect("W37-C10 site registered in GONE_OBJECT_SITES");
+            let dec = Decoder::new(64, row.code, DecoderOptions::NONE).decode();
+            assert_eq!(dec.memory_displacement64() as usize, row.reads[0], "{rva:#x}");
+            assert_eq!(dec.len(), row.code.len(), "{rva:#x}");
+            assert!(row.or_else.is_none(), "{rva:#x}");
+            assert!(!row.end_code.windows(3).any(|w| w == [0x65, 0x48, 0x8B]), "{rva:#x}");
+
+            const SITE_OFF: usize = 0x20;
+            const END_OFF: usize = 0x60;
+            let mut img = vec![0u8; 0x100];
+            img[SITE_OFF..SITE_OFF + row.code.len()].copy_from_slice(row.code);
+            img[END_OFF..END_OFF + row.end_code.len()].copy_from_slice(row.end_code);
+            let base = img.as_ptr() as usize;
+            let local = [GoneObjectRow {
+                at: SITE_OFF,
+                code: row.code,
+                reads: row.reads,
+                end: END_OFF,
+                end_code: row.end_code,
+                or_else: None,
+            }];
+
+            // Read through null at exact field offset routes cleanly to `end`.
+            let (rec, mut ctx) = fault(resolve_rva(base, SITE_OFF), row.reads[0]);
+            assert!(answer_gone_object(base, &local, &rec, &mut ctx), "{rva:#x}");
+            assert_eq!(ctx.Rip as usize, resolve_rva(base, END_OFF), "{rva:#x}");
+
+            // Writes (e.g. omitted `#1671` list writes) MUST be rejected.
+            let (mut rec_w, mut ctx_w) = fault(resolve_rva(base, SITE_OFF), row.reads[0]);
+            rec_w.ExceptionInformation[0] = 1;
+            assert!(!answer_gone_object(base, &local, &rec_w, &mut ctx_w), "{rva:#x} write");
+
+            // Wrong field offset rejected.
+            let (rec_f, mut ctx_f) = fault(resolve_rva(base, SITE_OFF), row.reads[0] + 0x10);
+            assert!(!answer_gone_object(base, &local, &rec_f, &mut ctx_f), "{rva:#x} field");
+
+            // Mutated continuation bytes fail closed.
+            img[END_OFF] ^= 1;
+            let (rec_m, mut ctx_m) = fault(resolve_rva(base, SITE_OFF), row.reads[0]);
+            assert!(!answer_gone_object(base, &local, &rec_m, &mut ctx_m), "{rva:#x} mutated");
+        }
     }
 
     #[test]
@@ -1144,9 +1200,9 @@ fn answer_empty_search(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT)
     true
 }
 
-/// Answers the 7 verified gone-object reads from `02-larpcity 3a4cf54bd #1633`
-/// (`sites` sorted ascending by `at`) by jumping to the verified skip continuation.
-/// Lock-free, allocation-free, and log-free for VEH safety.
+/// Answers the 18 verified read-only gone-object reads from `02-larpcity 3a4cf54bd #1633`
+/// and `8644d7615 #1671` (`sites` sorted ascending by `at`) by jumping to the verified skip continuation.
+/// List writes are strictly omitted. Lock-free, allocation-free, and log-free for VEH safety.
 pub fn answer_gone_object(
     base: usize,
     sites: &[GoneObjectRow],

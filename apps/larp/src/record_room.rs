@@ -10,7 +10,11 @@
 //! embeds 128 bytes and computes a 64-byte-aligned interior slice.
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use larp_loader::larp_titledb::RETAIL_1_0_2_1_BLAKE3;
+use larp_loader::larp_titledb::rvadb::apps::constant_room;
+use larp_loader::larp_titledb::rvadb::resolve_rva;
 
 /// Reserved empty/sentinel index mask value (`0x1_FFFF`).
 pub(crate) const EMPTY_INDEX: u32 = 0x1_FFFF;
@@ -97,6 +101,193 @@ pub(crate) fn taken_stub(none: usize, publish: &[u8], overflow: usize) -> Vec<u8
     code.extend(publish); // mov [rsi], eax; mov rax, rdi
     code.push(0xC3); // ret
     code
+}
+
+// ---------------------------------------------------------------------------
+// `W37-A21` (`02-larpcity 8003180e3` `#1635`): expand the `18 MiB`
+// material-constant heap into the unused `~9 MiB` tail of the pre-committed
+// R3 region (`~27 MiB`, 0 extra allocation) when `poolfix`'s `+46 MiB`
+// (`18 -> 64 MiB`) R3 slab growth is not active. The unsafe last-MiB
+// block-reuse fallback is intentionally excluded.
+// ---------------------------------------------------------------------------
+
+static CONSTANT_ROOM_BASE: AtomicUsize = AtomicUsize::new(0);
+static CONSTANT_ROOM_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the expanded material-constant heap size in bytes, or `0` when the
+/// tail expansion did not grow the stock `18 MiB` heap.
+pub(crate) fn constant_room_grown_bytes() -> usize {
+    CONSTANT_ROOM_BYTES.load(Ordering::Acquire)
+}
+
+/// Returns the expected material-constant heap size in MiB for `constant_heap`
+/// telemetry, preferring `poolfix`'s `64 MiB` expansion when active.
+pub(crate) fn constant_room_expected_mib(poolfix_matcb_grown: bool) -> u64 {
+    if poolfix_matcb_grown {
+        64
+    } else {
+        let grown = constant_room_grown_bytes();
+        if grown > 0 { (grown >> 20) as u64 } else { (constant_room::STOCK_MATCB_BYTES >> 20) as u64 }
+    }
+}
+
+fn fnv1a64(code: &[u8]) -> u64 {
+    code.iter().fold(0xCBF2_9CE4_8422_2325u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    })
+}
+
+/// Computes the page-rounded material-constant heap byte size filling the
+/// unused tail of `region` (`(base, len)`) while reserving `keep` bytes at the
+/// end for the 48-byte draw record pool. Leaves `bytes` unchanged if the
+/// region/heap is absent, misaligned, or overflows.
+pub(crate) fn plan_constant_room(region: (usize, usize), heap: usize, bytes: usize, keep: usize) -> usize {
+    if region.0 == 0 || heap == 0 || bytes == 0 || heap < region.0 {
+        return bytes;
+    }
+    let Some(end) = region.0.checked_add(region.1).and_then(|e| e.checked_sub(keep)) else {
+        return bytes;
+    };
+    let Some(used) = heap.checked_add(bytes) else {
+        return bytes;
+    };
+    let more = end.saturating_sub(used) / constant_room::PAGE * constant_room::PAGE;
+    bytes.checked_add(more).unwrap_or(bytes)
+}
+
+/// Replacement for `call 0x05AC_F0E0` at `0x00CC_8863`: grows the stock
+/// `18 MiB` material-constant heap into R3's unused tail (`0` extra alloc)
+/// when `poolfix` did not already grow R3 by `+46 MiB` (`18 -> 64 MiB`).
+extern "system" fn make_constant_heap(heap: usize, bytes: usize) {
+    let base = CONSTANT_ROOM_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `MAKER_RVA` verified before patching `MAKES_AT`.
+    let title: extern "system" fn(usize, usize) =
+        unsafe { std::mem::transmute(resolve_rva(base, constant_room::MAKER_RVA)) };
+    if crate::poolfix::material_pool_grown() {
+        title(heap, bytes);
+        return;
+    }
+    // SAFETY: `FUN_140cc8170` populates R3 region globals on this thread prior to `MAKES_AT`.
+    let (region_base, region_size) = unsafe {
+        let base_ptr = resolve_rva(base, constant_room::REGION_BASE_RVA) as *const usize;
+        let size_ptr = resolve_rva(base, constant_room::REGION_SIZE_RVA) as *const usize;
+        (base_ptr.read_volatile(), size_ptr.read_volatile())
+    };
+    if !constant_room::KNOWN_REGION_SIZES.contains(&region_size) {
+        tracing::warn!(
+            region_size,
+            "material constants: unknown R3 region size; keeping stock heap"
+        );
+        title(heap, bytes);
+        return;
+    }
+    let planned = plan_constant_room(
+        (region_base, region_size),
+        heap,
+        bytes,
+        constant_room::RECORD48_RESERVE_BYTES,
+    );
+    if planned > bytes {
+        // SAFETY: `FUN_140cc8170` reloads `LAID_BYTES_RVA` right after `MAKES_AT`
+        // to place the 48-byte draw record pool behind the expanded heap.
+        unsafe {
+            (resolve_rva(base, constant_room::LAID_BYTES_RVA) as *mut usize)
+                .write_volatile(planned);
+        }
+        title(heap, planned);
+        CONSTANT_ROOM_BYTES.store(planned, Ordering::Release);
+        tracing::info!(
+            "material constants: expanded {:.1} -> {:.1} MiB in unused R3 tail (0 extra alloc)",
+            bytes as f64 / f64::from(1 << 20),
+            planned as f64 / f64::from(1 << 20),
+        );
+    } else {
+        title(heap, bytes);
+        tracing::warn!("material constants: no unused R3 tail available; keeping stock heap");
+    }
+}
+
+/// # Safety
+/// The verified retail `1.0.2.1` image is mapped at `base`, stays mapped for
+/// process lifetime, and no title thread executes yet.
+unsafe fn place_constant_room(base: usize) -> Result<(), String> {
+    if base == 0 {
+        return Err("null image base".into());
+    }
+    // SAFETY: mapped image readable by contract.
+    let layout_got = unsafe {
+        std::slice::from_raw_parts(
+            resolve_rva(base, constant_room::LAYOUT_WINDOW_RVA) as *const u8,
+            constant_room::LAYOUT_WINDOW_ORIG.len(),
+        )
+    };
+    if layout_got != constant_room::LAYOUT_WINDOW_ORIG {
+        return Err(format!(
+            "title+{:#x} layout window bytes mismatch",
+            constant_room::LAYOUT_WINDOW_RVA
+        ));
+    }
+    // SAFETY: mapped image readable by contract.
+    let maker_got = unsafe {
+        std::slice::from_raw_parts(
+            resolve_rva(base, constant_room::MAKER_RVA) as *const u8,
+            constant_room::MAKER_ORIG.len(),
+        )
+    };
+    if maker_got != constant_room::MAKER_ORIG {
+        return Err(format!(
+            "title+{:#x} maker bytes mismatch",
+            constant_room::MAKER_RVA
+        ));
+    }
+    for (rva, len, want_fnv) in [
+        (constant_room::INIT_WORDS_RVA, constant_room::INIT_WORDS_LEN, constant_room::INIT_WORDS_FNV),
+        (constant_room::ALLOC_RVA, constant_room::ALLOC_LEN, constant_room::ALLOC_FNV),
+        (constant_room::FREE_RVA, constant_room::FREE_LEN, constant_room::FREE_FNV),
+    ] {
+        // SAFETY: mapped image readable by contract.
+        let span = unsafe { std::slice::from_raw_parts(resolve_rva(base, rva) as *const u8, len) };
+        if fnv1a64(span) != want_fnv {
+            return Err(format!("title+{rva:#x} FNV-1a mismatch"));
+        }
+    }
+    if CONSTANT_ROOM_BASE
+        .compare_exchange(0, base, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("already installed".into());
+    }
+    let makes_addr = resolve_rva(base, constant_room::MAKES_AT);
+    // SAFETY: verified whole 5-byte `call` inside `LAYOUT_WINDOW_ORIG`, no title thread runs yet.
+    if let Err(err) = unsafe {
+        larp_loader::call_site(
+            makes_addr,
+            &constant_room::MAKES_CALL_ORIG,
+            make_constant_heap as *const () as usize,
+        )
+    } {
+        CONSTANT_ROOM_BASE.store(0, Ordering::Release);
+        return Err(format!("title+{:#x} not patched: {err}", constant_room::MAKES_AT));
+    }
+    Ok(())
+}
+
+/// Installs the default-ON retail `1.0.2.1` material-constant heap tail
+/// expansion (`W37-A21`, `0` extra alloc, fails closed on any byte mismatch).
+///
+/// # Safety
+/// The mapped title image stays mapped at `base` and no title thread runs yet.
+pub(crate) unsafe fn install_constant_room(hash: &str, base: usize) {
+    if !hash.eq_ignore_ascii_case(RETAIL_1_0_2_1_BLAKE3) {
+        return;
+    }
+    // SAFETY: caller guarantees mapped retail `1.0.2.1` image before title threads start.
+    if let Err(why) = unsafe { place_constant_room(base) } {
+        tracing::warn!("material constants: {why}; keeping title heap size");
+    }
 }
 
 #[cfg(test)]
@@ -286,5 +477,70 @@ mod tests {
             });
             assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
         }
+    }
+
+    #[test]
+    fn constant_room_fills_unused_tail_and_reserves_record_pool() {
+        let keep = constant_room::RECORD48_RESERVE_BYTES;
+        let region = (0x1000_0000usize, constant_room::STOCK_REGION_SIZE);
+        let stock_records = 20_000 * constant_room::RECORD48_SIZE;
+        let heap = region.0
+            + constant_room::STOCK_REGION_SIZE
+            - (9 << 20)
+            - stock_records
+            - constant_room::STOCK_MATCB_BYTES;
+        let planned = plan_constant_room(region, heap, constant_room::STOCK_MATCB_BYTES, keep);
+        assert!(planned > constant_room::STOCK_MATCB_BYTES + (7 << 20));
+        assert!((planned - constant_room::STOCK_MATCB_BYTES).is_multiple_of(constant_room::PAGE));
+        assert!(heap + planned + keep <= region.0 + region.1);
+
+        // Poolfix R3 +4 MiB without matcb also fits safely without overrunning `keep`.
+        let r3_plus = (0x1000_0000usize, constant_room::STOCK_REGION_SIZE + constant_room::POOLFIX_R3_EXTRA_BYTES);
+        let planned_plus = plan_constant_room(r3_plus, heap, constant_room::STOCK_MATCB_BYTES, keep);
+        assert_eq!(planned_plus, planned + constant_room::POOLFIX_R3_EXTRA_BYTES);
+        assert!(heap + planned_plus + keep <= r3_plus.0 + r3_plus.1);
+    }
+
+    #[test]
+    fn constant_room_refuses_absent_unknown_or_overflowing_regions() {
+        let bytes = constant_room::STOCK_MATCB_BYTES;
+        let keep = constant_room::RECORD48_RESERVE_BYTES;
+        for (region, heap, sz) in [
+            ((0, constant_room::STOCK_REGION_SIZE), 0x1000, bytes),
+            ((0x1000, constant_room::STOCK_REGION_SIZE), 0, bytes),
+            ((0x1000, constant_room::STOCK_REGION_SIZE), 0x1000, 0),
+            ((0x2000, constant_room::STOCK_REGION_SIZE), 0x1000, bytes),
+            ((0x1000, 0), 0x1000, bytes),
+            ((0x1000, usize::MAX), 0x1000, bytes),
+            ((0x1000, bytes + constant_room::PAGE), 0x1000, bytes),
+        ] {
+            assert_eq!(plan_constant_room(region, heap, sz, keep), sz);
+        }
+    }
+
+    #[test]
+    fn constant_room_byte_guard_fails_closed_without_writing() {
+        assert_eq!(fnv1a64(&constant_room::LAYOUT_WINDOW_ORIG), constant_room::LAYOUT_WINDOW_FNV);
+        assert_eq!(fnv1a64(&constant_room::MAKER_ORIG), constant_room::MAKER_FNV);
+        // SAFETY: non-matching build exits before touching `base`.
+        unsafe { install_constant_room("0000", 0) };
+        let page = vec![0u8; constant_room::LAYOUT_WINDOW_ORIG.len()];
+        let fake_base = (page.as_ptr() as usize).wrapping_sub(constant_room::LAYOUT_WINDOW_RVA);
+        // SAFETY: only reads `page` and fails closed on mismatch.
+        let err = unsafe { place_constant_room(fake_base) }.unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        assert!(page.iter().all(|&b| b == 0));
+        assert_eq!(CONSTANT_ROOM_BASE.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn constant_room_expected_mib_tracks_poolfix_and_tail_expansion() {
+        let prev = CONSTANT_ROOM_BYTES.swap(0, Ordering::AcqRel);
+        assert_eq!(constant_room_expected_mib(true), 64);
+        assert_eq!(constant_room_expected_mib(false), 18);
+        CONSTANT_ROOM_BYTES.store(27 << 20, Ordering::Release);
+        assert_eq!(constant_room_expected_mib(true), 64);
+        assert_eq!(constant_room_expected_mib(false), 27);
+        CONSTANT_ROOM_BYTES.store(prev, Ordering::Release);
     }
 }
