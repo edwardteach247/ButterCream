@@ -1714,11 +1714,12 @@ fn small_bucket_target_for_tier(
     }
     if low_vram {
         // 8 GB GPUs (`low_vram = true`) run only 1+1 small shards (1 cold pool):
-        // cap small spares tightly to avoid bloating VRAM or triggering eviction/spill.
+        // hold 4 warm 8 MiB spares (32 MiB) when headroom allows (`effective >= 6`)
+        // to absorb driving bursts without sync CreateHeap hitches (BNT-199).
         if effective_base >= 6 {
-            2
+            4
         } else if effective_base >= 4 {
-            1
+            2
         } else {
             0
         }
@@ -5554,11 +5555,11 @@ mod tests {
         assert!(spare_kind(large_rtds_64m, b32) == SpareKind::Large);
 
         // 8 GB VRAM (`low_vram = true`): strictly leaner than legacy at every effective level,
-        // with RT/DS capped to 1 spare so regular non-RT/DS streaming pools keep the extra slots.
+        // with RT/DS capped to 1 spare and 4/2 small 8 MiB spares to absorb driving bursts (BNT-199).
         for (eff, exp_reg, exp_rtds, exp_small, exp_large, exp_cap_mb) in [
-            (12usize, 11usize, 1usize, 2usize, 0usize, 400u64), // legacy: 480 MiB (-80 MiB)
-            (6, 5, 1, 2, 0, 208),                               // legacy: 352 MiB (-144 MiB)
-            (4, 3, 1, 1, 0, 136),                               // legacy: 208 MiB (-72 MiB)
+            (12usize, 11usize, 1usize, 4usize, 0usize, 416u64), // legacy: 480 MiB (-64 MiB)
+            (6, 5, 1, 4, 0, 224),                               // legacy: 352 MiB (-128 MiB)
+            (4, 3, 1, 2, 0, 144),                               // legacy: 208 MiB (-64 MiB)
             (3, 2, 1, 0, 0, 96),                                // legacy: 104 MiB (-8 MiB)
             (2, 1, 1, 0, 0, 64),
             (1, 1, 0, 0, 0, 32),
@@ -6227,10 +6228,12 @@ mod tests {
         assert_eq!(small_bucket_target_with_floor(2, true, true, true, 1), 1);
         assert_eq!(adaptive_cap_bytes_with_floor(0, 8 * MIB, true, true, true, 1), 4 * MIB);
         assert_eq!(adaptive_cap_bytes_with_floor(1, 8 * MIB, true, true, true, 1), 12 * MIB);
-        // On low_vram 8 GB (32/8 MiB blocks), effective=0..=3 retains 1x 8 MiB small spare.
+        // On low_vram 8 GB (32/8 MiB blocks), effective=0..=3 retains 1x 8 MiB small spare;
+        // effective>=4 holds 2 and effective>=6 holds 4 to absorb driving bursts (BNT-199).
         assert_eq!(small_bucket_target_with_floor(0, true, false, true, 1), 1);
         assert_eq!(small_bucket_target_with_floor(3, true, false, true, 1), 1);
-        assert_eq!(small_bucket_target_with_floor(6, true, false, true, 1), 2);
+        assert_eq!(small_bucket_target_with_floor(4, true, false, true, 1), 2);
+        assert_eq!(small_bucket_target_with_floor(6, true, false, true, 1), 4);
         assert_eq!(adaptive_cap_bytes_with_floor(0, 32 * MIB, true, false, true, 1), 8 * MIB);
         // True OOM (floor=0) returns 0 MiB.
         assert_eq!(adaptive_cap_bytes_with_floor(0, 8 * MIB, true, true, true, 0), 0);
