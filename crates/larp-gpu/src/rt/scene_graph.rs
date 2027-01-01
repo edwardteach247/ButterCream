@@ -270,6 +270,7 @@ fn first_diff_aligned(a: &[AlignedDesc], b: &[AlignedDesc], use_avx2: bool) -> u
 /// immediately if any differing slot changed `guest_blas_va` (dwords 14..16) or if more than
 /// `max_dirty` slots differ.
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(test), allow(dead_code))]
 #[target_feature(enable = "avx2")]
 unsafe fn collect_diff_aligned_same_blas_avx2(
     a: &[AlignedDesc],
@@ -335,6 +336,7 @@ unsafe fn collect_diff_aligned_same_blas_avx2(
     true
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn collect_diff_aligned_same_blas_scalar(
     a: &[AlignedDesc],
@@ -357,6 +359,7 @@ fn collect_diff_aligned_same_blas_scalar(
     true
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn collect_diff_aligned_same_blas(
     a: &[AlignedDesc],
@@ -1014,9 +1017,15 @@ impl BlasIndex {
                     }
                 }
                 if ok {
+                    if super::p78_prof_enabled() {
+                        SG_PROF_PAGED_SYNC.fetch_add(1, Ordering::Relaxed);
+                    }
                     return;
                 }
             }
+        }
+        if super::p78_prof_enabled() {
+            SG_PROF_FULL_SYNC.fetch_add(1, Ordering::Relaxed);
         }
         self.sync(live_gen, table, offsets);
     }
@@ -5476,6 +5485,34 @@ static P78_SOA_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static P78_VERIFY_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static SEEN_P78_TLAS_DESTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+static SG_PROF_CALLS: AtomicU64 = AtomicU64::new(0);
+static SG_PROF_PAGED_NS: AtomicU64 = AtomicU64::new(0);
+static SG_PROF_GUEST_NS: AtomicU64 = AtomicU64::new(0);
+static SG_PROF_FD_NS: AtomicU64 = AtomicU64::new(0);
+static SG_PROF_REPACK_NS: AtomicU64 = AtomicU64::new(0);
+static SG_PROF_ALLOC_NS: AtomicU64 = AtomicU64::new(0);
+static SG_PROF_WC_NS: AtomicU64 = AtomicU64::new(0);
+static SG_PROF_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+static SG_PROF_FULL_SYNC: AtomicU64 = AtomicU64::new(0);
+static SG_PROF_PAGED_SYNC: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn p78_sg_prof_summary() -> String {
+    let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
+    format!(
+        "c={} paged={:.1} guest={:.1}(fd={:.1} repack={:.1}) alloc={:.1} wc={:.1} lock={:.1} psync={}/{}",
+        SG_PROF_CALLS.load(Ordering::Relaxed),
+        ms(&SG_PROF_PAGED_NS),
+        ms(&SG_PROF_GUEST_NS),
+        ms(&SG_PROF_FD_NS),
+        ms(&SG_PROF_REPACK_NS),
+        ms(&SG_PROF_ALLOC_NS),
+        ms(&SG_PROF_WC_NS),
+        ms(&SG_PROF_LOCK_NS),
+        SG_PROF_PAGED_SYNC.load(Ordering::Relaxed),
+        SG_PROF_FULL_SYNC.load(Ordering::Relaxed),
+    )
+}
+
 /// Cold path called only when a new `tlas_dest` target is first inserted into
 /// `partitioned_by_tlas` (~6 calls total per session; zero hot-path locks).
 fn register_p78_tlas_target(tlas_dest: u64) {
@@ -5537,6 +5574,7 @@ struct PartitionLoc {
     last_touched_epoch: u64,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy)]
 struct P78EntityState {
     guest_blas_va: u64,
@@ -5561,6 +5599,7 @@ struct P78EntityState {
 
 /// Zero-allocation epoch-cleared flat intrusive hash bucket index (`NS3-4.2`)
 /// replacing per-frame `FastMap<u64, Vec<u32>>` heap churn in `sync_guest_and_pack`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
 struct FlatBucketIndex {
     heads: Vec<u32>,
@@ -5572,6 +5611,7 @@ struct FlatBucketIndex {
     mask: usize,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl FlatBucketIndex {
     #[inline]
     fn reset(&mut self, expected_items: usize) {
@@ -5698,6 +5738,7 @@ impl FlatBucketIndex {
 /// mask, flags, world position)` across `p78_parallel` chunk shuffles, volatile `InstanceID` /
 /// `Contrib` staging indices, and camera-relative TLAS origin shifts, while emitting 100%
 /// bit-exact `packed_descs` and `copy_offsets` with zero per-frame HashMap heap allocations.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
 struct P78TlasEmitState {
     entities: Vec<P78EntityState>,
@@ -5736,13 +5777,17 @@ struct P78TlasEmitState {
 }
 
 /// Translation jitter tolerance (meters) when TLAS origin is stationary.
+#[cfg_attr(not(test), allow(dead_code))]
 const STATIC_WORLD_TOL_STILL: f32 = 1e-3;
 /// Consensus translation tolerance (meters) under camera-relative TLAS origin shifts
 /// (covers FP32 `world - cam` subtraction rounding across multi-km maps).
+#[cfg_attr(not(test), allow(dead_code))]
 const ORIGIN_DELTA_TOL: f32 = 0.05;
 /// Spatial hash cell width (meters; strictly > 2 * `ORIGIN_DELTA_TOL`).
+#[cfg_attr(not(test), allow(dead_code))]
 const SPATIAL_CELL_SIZE: f32 = 1.0;
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn canonical_f32_bits(w: u32) -> u32 {
     if (w & TRANSFORM_MAG_MASK) == 0 { 0 } else { w }
@@ -5750,6 +5795,7 @@ fn canonical_f32_bits(w: u32) -> u32 {
 
 /// Stable physical structural hash independent of volatile `InstanceID` (`w[12] & 0x00FF_FFFF`),
 /// `ContributionToHitGroupIndex` (`w[13] & 0x00FF_FFFF`), slot order, and translation (`w[3,7,11]`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn phys_struct_hash(d: &AlignedDesc) -> u64 {
     let mut h = 0x517C_C1B7_2722_0A95u64;
@@ -5771,6 +5817,7 @@ fn phys_struct_hash(d: &AlignedDesc) -> u64 {
 }
 
 /// Exact structural equality on `(guest_blas_va, canonical 3x3 rot/scale, mask_8, flags_4)`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn phys_struct_eq(a: &AlignedDesc, b: &AlignedDesc) -> bool {
     a.0[14] == b.0[14]
@@ -5790,6 +5837,7 @@ fn phys_struct_eq(a: &AlignedDesc, b: &AlignedDesc) -> bool {
 
 /// Extracts bitwise-validated finite translation `(tx, ty, tz)` from a guest descriptor
 /// (rejecting NaN/Inf/`|x| > 1e10` via integer magnitude compare, never SM6 `isfinite()`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn extract_translation(d: &AlignedDesc) -> Option<[f32; 3]> {
     let bx = d.0[3];
@@ -5804,11 +5852,13 @@ fn extract_translation(d: &AlignedDesc) -> Option<[f32; 3]> {
     Some([f32::from_bits(bx), f32::from_bits(by), f32::from_bits(bz)])
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn quantize_cell_axis(v: f32) -> i64 {
     ((v as f64) / (SPATIAL_CELL_SIZE as f64)).floor() as i64
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn phys_spatial_key(phys_h: u64, cx: i64, cy: i64, cz: i64) -> u64 {
     let mut h = phys_h;
@@ -5818,6 +5868,7 @@ fn phys_spatial_key(phys_h: u64, cx: i64, cy: i64, cz: i64) -> u64 {
     h ^ (h >> 31)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn translation_static_under_delta(
     old: &AlignedDesc,
@@ -5848,6 +5899,7 @@ fn translation_static_under_delta(
 /// by sampling up to 48 unique-orientation physical-key pairs between `unclaimed` and
 /// `unresolved`. Returns `(delta, tol)` — `([0.0; 3], 1e-3)` when stationary or unconfirmed,
 /// `(consensus_delta, 0.05)` when a majority of world buildings shifted together.
+#[cfg_attr(not(test), allow(dead_code))]
 fn estimate_tlas_origin_delta(
     entities: &[P78EntityState],
     guest: &[AlignedDesc],
@@ -5935,6 +5987,7 @@ fn estimate_tlas_origin_delta(
 }
 
 /// Candidate spatial cell coordinates along one axis for `v` within `tol` of cell edges.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn axis_cell_candidates(v: f32, tol: f32) -> ([i64; 2], usize) {
     let f = (v as f64) / (SPATIAL_CELL_SIZE as f64);
@@ -5950,6 +6003,7 @@ fn axis_cell_candidates(v: f32, tol: f32) -> ([i64; 2], usize) {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 fn raw_desc_sem_eq(a: &AlignedDesc, b: &AlignedDesc, use_avx2: bool) -> bool {
     if desc_eq_aligned_fast(a, b, use_avx2) {
@@ -5982,6 +6036,7 @@ fn pack_guest_desc_flat(
     (out, copy_off, u8::from(!finite))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl P78TlasEmitState {
     #[inline]
     fn push_dynamic_list(&mut self, ent_idx: u32) {
@@ -6696,12 +6751,153 @@ impl PartitionedRtSceneRegistry {
         self.promote_quiet_batch_entities(epoch);
     }
 
+    /// Fast production sync for `emit_tlas_instances_p78_retained_soa`:
+    /// keeps zero-delta frame skipping (`first_diff == count && !blas_changed`) and
+    /// unchanged prefix preservation (`start = first_diff`), and repacks changed suffixes
+    /// directly with software prefetching — eliminating the ~10 s spatial-hash overhead
+    /// that cost ~15x more than `resolve_guest_blas` + `pack_guest_desc_flat` on
+    /// chunk-shuffled frames (`BNT-215`). Output is 100% bit-exact with
+    /// `reference_pack_uncached`.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_guest_direct(
+        &mut self,
+        emit: &mut P78TlasEmitState,
+        guest: &[AlignedDesc],
+        blas: &BlasIndex,
+        live_gen: u64,
+        table_ptr: usize,
+        table_len: usize,
+        offsets_len: usize,
+        write_array: bool,
+    ) -> (SyncStats, u64) {
+        let count = guest.len();
+        let old_len = emit.raw_guest.len();
+        let use_avx2 = has_avx2();
+        let blas_changed = emit.last_live_gen != live_gen
+            || emit.last_blas_gen != blas.global_gen
+            || emit.last_table_ptr != table_ptr
+            || emit.last_table_len != table_len
+            || emit.last_offsets_len != offsets_len;
+        let need_copy_refresh = write_array && !emit.last_write_array;
+        let size_changed = count != old_len;
+        let sg_prof = super::p78_prof_enabled();
+        let t_fd = sg_prof.then(std::time::Instant::now);
+        let first_diff = if !size_changed {
+            first_diff_aligned(&emit.raw_guest, guest, use_avx2)
+        } else {
+            0
+        };
+        if let Some(t) = t_fd {
+            SG_PROF_FD_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+
+        if !size_changed && first_diff == count && !blas_changed && !need_copy_refresh {
+            emit.last_static_reused = count as u64;
+            self.emit_static = count;
+            self.emit_dynamic = 0;
+            if count != 0 {
+                P78_DELTA_SKIPPED.fetch_add(count as u64, Ordering::Relaxed);
+            }
+            return (
+                SyncStats {
+                    total: count,
+                    unchanged_frame: emit.last_gpu_slice.is_some(),
+                    slot_hits: count,
+                    blas_unchanged_hits: count,
+                    retained_hits: count,
+                    full_updates: 0,
+                    misses: emit.cached_misses,
+                },
+                0,
+            );
+        }
+
+        let t_repack = sg_prof.then(std::time::Instant::now);
+        let start = if !size_changed && !blas_changed && !need_copy_refresh && emit.cached_misses == 0 {
+            first_diff
+        } else {
+            0
+        };
+        if emit.packed_descs.len() < count {
+            emit.packed_descs.resize(count, AlignedDesc([0u32; 16]));
+        } else {
+            emit.packed_descs.truncate(count);
+        }
+        if emit.copy_offsets.len() < count {
+            emit.copy_offsets.resize(count, NONE);
+        } else {
+            emit.copy_offsets.truncate(count);
+        }
+        if emit.raw_guest.len() < count {
+            emit.raw_guest.resize(count, AlignedDesc([0u32; 16]));
+        } else {
+            emit.raw_guest.truncate(count);
+        }
+
+        // `start > 0` only runs when `emit.cached_misses == 0` and BLAS metadata is unchanged,
+        // so the preserved prefix `0..start` is guaranteed to have zero misses.
+        let mut misses = 0u32;
+        for i in start..count {
+            if i + 4 < count {
+                let nb = u64_from_pair(guest[i + 4].0[14], guest[i + 4].0[15]);
+                if nb != 0 {
+                    blas.prefetch(nb);
+                }
+            }
+            let g = &guest[i];
+            let guest_blas_va = u64_from_pair(g.0[14], g.0[15]);
+            let (host_va, coff, ms) = resolve_guest_blas(blas, guest_blas_va);
+            let (packed, packed_coff, _) =
+                pack_guest_desc_flat(g, host_va, coff, ms, use_avx2);
+            emit.packed_descs[i] = packed;
+            emit.copy_offsets[i] = packed_coff;
+            misses += u32::from(ms);
+        }
+        emit.raw_guest[start..count].copy_from_slice(&guest[start..count]);
+        if let Some(t) = t_repack {
+            SG_PROF_REPACK_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+
+        let updated = count.saturating_sub(start);
+        let skipped = start;
+        if updated != 0 {
+            self.deltas_applied += updated as u64;
+            P78_DELTA_PATCHED.fetch_add(updated as u64, Ordering::Relaxed);
+        }
+        if skipped != 0 {
+            P78_DELTA_SKIPPED.fetch_add(skipped as u64, Ordering::Relaxed);
+        }
+        emit.cached_misses = misses;
+        emit.last_static_reused = skipped as u64;
+        self.emit_static = skipped;
+        self.emit_dynamic = updated;
+        emit.last_live_gen = live_gen;
+        emit.last_blas_gen = blas.global_gen;
+        emit.last_table_ptr = table_ptr;
+        emit.last_table_len = table_len;
+        emit.last_offsets_len = offsets_len;
+        emit.last_write_array = emit.last_write_array || write_array;
+        (
+            SyncStats {
+                total: count,
+                unchanged_frame: false,
+                slot_hits: skipped,
+                blas_unchanged_hits: skipped,
+                retained_hits: skipped,
+                full_updates: updated,
+                misses,
+            },
+            updated as u64,
+        )
+    }
+
     /// Directly syncs a live guest TLAS snapshot using stable physical identity
     /// `(guest_blas_va, 3x3 rot/scale, mask, flags, world position)` across
     /// `p78_parallel` 4-worker chunk shuffles, volatile per-frame `InstanceID` /
     /// `Contrib` staging indices, and camera-relative TLAS origin shifts, while
     /// emitting 100% bit-exact slot-ordered `AlignedDesc` + `copy_offset` arrays
     /// with zero per-frame HashMap heap allocations.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn sync_guest_and_pack(
         &mut self,
@@ -7822,17 +8018,30 @@ pub(super) fn emit_tlas_instances_p78_retained_soa(
         mgr.frame = mgr.frame.wrapping_add(1).max(1);
         let mgr_frame = mgr.frame;
         let frame_tick = SHARED_P78_FRAME_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+        let sg_prof = super::p78_prof_enabled();
+        if sg_prof {
+            SG_PROF_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let t_paged = sg_prof.then(std::time::Instant::now);
         mgr.blas.sync_paged(live_gen, prev_live_gen, table, offsets, dirty_chunks);
+        if let Some(t) = t_paged {
+            SG_PROF_PAGED_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let t_lock = sg_prof.then(std::time::Instant::now);
         let slot = get_or_create_shared_p78_tlas_slot(
             &mut mgr.shared_slot_cache,
             tlas_dest,
             frame_tick,
         );
         let mut inner = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = t_lock {
+            SG_PROF_LOCK_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let SharedP78TlasInner { reg, emit, .. } = &mut *inner;
         let prev_promos = reg.promotions;
         let prev_demos = reg.demotions;
-        let (stats, deltas) = reg.sync_guest_and_pack(
+        let t_guest = sg_prof.then(std::time::Instant::now);
+        let (stats, deltas) = reg.sync_guest_direct(
             emit,
             guest,
             &mgr.blas,
@@ -7842,6 +8051,9 @@ pub(super) fn emit_tlas_instances_p78_retained_soa(
             offsets.len(),
             write_array,
         );
+        if let Some(t) = t_guest {
+            SG_PROF_GUEST_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         let dp = reg.promotions.saturating_sub(prev_promos);
         let dd = reg.demotions.saturating_sub(prev_demos);
         let emitted = if stats.unchanged_frame
@@ -7874,7 +8086,11 @@ pub(super) fn emit_tlas_instances_p78_retained_soa(
                 0
             };
             let total = desc_bytes.checked_add(copy_bytes)?;
+            let t_alloc = sg_prof.then(std::time::Instant::now);
             let (slab, slice_at) = alloc_instance_slice(total)?;
+            if let Some(t) = t_alloc {
+                SG_PROF_ALLOC_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             let copy_slice_off = if write_array {
                 Some(slice_at + desc_bytes)
             } else {
@@ -7883,10 +8099,14 @@ pub(super) fn emit_tlas_instances_p78_retained_soa(
             let copy_offsets_id = if write_array { alloc_copy_offsets_id() } else { 0 };
             // SAFETY: `[slice_at .. slice_at + total)` is exclusively carved inside `slab.data`,
             // 64-byte aligned, write-only from the CPU, and immutable for `Arc<InstanceSlab>`.
+            let t_wc = sg_prof.then(std::time::Instant::now);
             unsafe {
                 let dst = slab.data.add(slice_at as usize);
                 let coff_dst = copy_slice_off.map(|coff_at| slab.data.add(coff_at as usize));
                 copy_descs_and_offsets_wc(dst, &emit.packed_descs, coff_dst, &emit.copy_offsets);
+            }
+            if let Some(t) = t_wc {
+                SG_PROF_WC_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             let desc_gpu_va = slab.gpu + slice_at;
             emit.last_gpu_slice = Some(CachedGpuSlice {
@@ -10970,5 +11190,104 @@ mod tests {
         assert_eq!(emit.packed_descs.iter().map(|d| d.0).collect::<Vec<_>>(), ref_d2);
         assert_eq!(emit.copy_offsets, ref_c2);
         assert_eq!(st2.misses, ref_m2);
+    }
+
+    #[test]
+    fn bnt215_sync_guest_direct_matches_reference_pack_uncached() {
+        let mut table = Vec::new();
+        let mut offsets = Vec::new();
+        for i in 0..8usize {
+            table.push(0x4000_0000 + (i as u64) * 0x1000);
+            table.push(0x9000_0000 + (i as u64) * 0x2000);
+            offsets.push(i as u32 * 4);
+        }
+        let make_inst = |i: usize, tx: f32, blas_va: u64| {
+            let mut d = [0u32; 16];
+            d[0] = 1.0f32.to_bits();
+            d[3] = tx.to_bits();
+            d[5] = 1.0f32.to_bits();
+            d[10] = 1.0f32.to_bits();
+            d[12] = i as u32;
+            d[13] = (0xFFu32 << 24) | (i as u32);
+            d[14] = blas_va as u32;
+            d[15] = (blas_va >> 32) as u32;
+            AlignedDesc(d)
+        };
+        let mut blas = BlasIndex::default();
+        blas.sync(1, &table, &offsets);
+        let mut reg = PartitionedRtSceneRegistry::default();
+        let mut emit = P78TlasEmitState::default();
+
+        let check = |reg: &mut PartitionedRtSceneRegistry,
+                     emit: &mut P78TlasEmitState,
+                     guest: &[AlignedDesc],
+                     blas: &BlasIndex,
+                     live_gen: u64,
+                     table: &[u64],
+                     offsets: &[u32],
+                     write_array: bool| {
+            let (st, d) = reg.sync_guest_direct(
+                emit,
+                guest,
+                blas,
+                live_gen,
+                table.as_ptr() as usize,
+                table.len(),
+                offsets.len(),
+                write_array,
+            );
+            let raw: Vec<[u32; 16]> = guest.iter().map(|x| x.0).collect();
+            let (ref_d, ref_c, ref_m) = reference_pack_uncached(&raw, table, offsets, write_array);
+            assert_eq!(emit.packed_descs.iter().map(|x| x.0).collect::<Vec<_>>(), ref_d);
+            if write_array {
+                assert_eq!(emit.copy_offsets, ref_c);
+            }
+            assert_eq!(st.misses, ref_m);
+            (st, d)
+        };
+
+        let frame0: Vec<AlignedDesc> = (0..12)
+            .map(|i| make_inst(i, i as f32 * 2.0, table[(i % 8) * 2]))
+            .collect();
+        let (_, d0) = check(&mut reg, &mut emit, &frame0, &blas, 1, &table, &offsets, false);
+        assert_eq!(d0, 12);
+
+        // Switching write_array false -> true must force a full refresh.
+        let (st_wa, d_wa) = check(&mut reg, &mut emit, &frame0, &blas, 1, &table, &offsets, true);
+        assert_eq!(d_wa, 12);
+        assert_eq!(st_wa.slot_hits, 0);
+
+        // Identical frame skips packing.
+        let (st_skip, d_skip) = check(&mut reg, &mut emit, &frame0, &blas, 1, &table, &offsets, true);
+        assert_eq!(d_skip, 0);
+        assert_eq!(st_skip.slot_hits, 12);
+
+        // Prefix preserved when only tail mutates and cached_misses == 0.
+        let mut frame1 = frame0.clone();
+        frame1[9].0[3] = 99.5f32.to_bits();
+        let (st_tail, d_tail) = check(&mut reg, &mut emit, &frame1, &blas, 1, &table, &offsets, true);
+        assert_eq!(st_tail.slot_hits, 9);
+        assert_eq!(d_tail, 3);
+
+        // Unresolved BLAS increments cached_misses, forcing full repack next frame until resolved.
+        let mut frame_miss = frame1.clone();
+        frame_miss[2].0[14] = 0xDEAD_0000;
+        frame_miss[2].0[15] = 0;
+        let (st_miss, _) = check(&mut reg, &mut emit, &frame_miss, &blas, 1, &table, &offsets, true);
+        assert_eq!(st_miss.misses, 1);
+
+        // Grow and shrink sizes cleanly.
+        let mut frame_grow = frame1.clone();
+        frame_grow.push(make_inst(12, 24.0, table[0]));
+        let (_, d_grow) = check(&mut reg, &mut emit, &frame_grow, &blas, 1, &table, &offsets, true);
+        assert_eq!(d_grow, 13);
+        let (_, d_shrink) = check(&mut reg, &mut emit, &frame_grow[..5], &blas, 1, &table, &offsets, true);
+        assert_eq!(d_shrink, 5);
+
+        // BLAS table generation change invalidates cached host VAs.
+        table[1] = 0xB000_0000;
+        blas.sync(2, &table, &offsets);
+        let (_, d_gen) = check(&mut reg, &mut emit, &frame_grow[..5], &blas, 2, &table, &offsets, true);
+        assert_eq!(d_gen, 5);
     }
 }

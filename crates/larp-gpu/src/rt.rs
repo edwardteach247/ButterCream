@@ -5966,6 +5966,8 @@ struct FadingEntry<K> {
 struct FadingPlaces<K = Arc<Range>> {
     /// Quarantine list of retired BLAS address ranges `(retire_frame, addr, len, keep)`.
     fading: Vec<FadingEntry<K>>,
+    /// O(1) index from `addr` to its position in `fading` (avoids O(N) `retain_mut` per retire).
+    index_by_addr: std::collections::HashMap<u64, usize>,
     /// Preserved BLAS `places` metadata lookup slots keyed by BLAS start address.
     slots: std::collections::HashMap<u64, FadingSlotMeta>,
     /// Removed `keep` handles waiting to be dropped outside `MAP` and `FADING_PLACES`.
@@ -5976,6 +5978,7 @@ impl<K> Default for FadingPlaces<K> {
     fn default() -> Self {
         Self {
             fading: Vec::new(),
+            index_by_addr: std::collections::HashMap::new(),
             slots: std::collections::HashMap::new(),
             pending_drop: Vec::new(),
         }
@@ -5984,20 +5987,20 @@ impl<K> Default for FadingPlaces<K> {
 
 impl<K> FadingPlaces<K> {
     fn on_retire(&mut self, now: u64, addr: u64, len: u64, meta: FadingSlotMeta, keep: Option<K>) {
-        let mut evicted = Vec::new();
-        self.fading.retain_mut(|f| {
-            if f.addr == addr {
-                if let Some(old) = f.keep.take() {
-                    evicted.push(old);
-                }
-                false
-            } else {
-                true
-            }
-        });
-        self.pending_drop.extend(evicted);
         self.slots.insert(addr, meta);
-        self.fading.push(FadingEntry { retire_frame: now, addr, len, keep });
+        if let Some(&idx) = self.index_by_addr.get(&addr) {
+            let entry = &mut self.fading[idx];
+            if let Some(old) = entry.keep.take() {
+                self.pending_drop.push(old);
+            }
+            entry.retire_frame = now;
+            entry.len = len;
+            entry.keep = keep;
+        } else {
+            let idx = self.fading.len();
+            self.fading.push(FadingEntry { retire_frame: now, addr, len, keep });
+            self.index_by_addr.insert(addr, idx);
+        }
         FADING_DEFERRED.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -6011,20 +6014,26 @@ impl<K> FadingPlaces<K> {
         let end = at.saturating_add(bytes);
         let mut cleared = 0u64;
         let mut dropped = Vec::new();
-        let slots = &mut self.slots;
-        self.fading.retain_mut(|f| {
-            let from = f.addr;
-            let f_end = from.saturating_add(f.len);
+        let mut i = 0usize;
+        while i < self.fading.len() {
+            let from = self.fading[i].addr;
+            let f_end = from.saturating_add(self.fading[i].len);
             let over = from != at && from < end && at < f_end;
             if over {
-                slots.remove(&from);
-                if let Some(old) = f.keep.take() {
+                let mut removed = self.fading.swap_remove(i);
+                self.index_by_addr.remove(&from);
+                if i < self.fading.len() {
+                    self.index_by_addr.insert(self.fading[i].addr, i);
+                }
+                self.slots.remove(&from);
+                if let Some(old) = removed.keep.take() {
                     dropped.push(old);
                 }
                 cleared += 1;
+            } else {
+                i += 1;
             }
-            !over
-        });
+        }
         if cleared != 0 {
             FADING_OVERLAP_CLEARED.fetch_add(cleared, Ordering::Relaxed);
         }
@@ -6046,22 +6055,28 @@ impl<K> FadingPlaces<K> {
         let mut retired = 0u64;
         let mut preserved = 0u64;
         let mut dropped = Vec::new();
-        let slots = &mut self.slots;
-        self.fading.retain_mut(|f| {
-            let stays = f.retire_frame.saturating_add(FADING_FRAMES) > now;
+        let mut i = 0usize;
+        while i < self.fading.len() {
+            let stays = self.fading[i].retire_frame.saturating_add(FADING_FRAMES) > now;
             if !stays {
-                if let Some(old) = f.keep.take() {
+                let mut removed = self.fading.swap_remove(i);
+                self.index_by_addr.remove(&removed.addr);
+                if i < self.fading.len() {
+                    self.index_by_addr.insert(self.fading[i].addr, i);
+                }
+                if let Some(old) = removed.keep.take() {
                     dropped.push(old);
                 }
-                if !is_active(f.addr) {
-                    slots.remove(&f.addr);
+                if !is_active(removed.addr) {
+                    self.slots.remove(&removed.addr);
                     retired += 1;
                 } else {
                     preserved += 1;
                 }
+            } else {
+                i += 1;
             }
-            stays
-        });
+        }
         if retired != 0 {
             FADING_RETIRED.fetch_add(retired, Ordering::Relaxed);
         }
@@ -10552,6 +10567,7 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
         static LEAF_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut leaf_diag = omm::Tier0LeafDiag::default();
+    let t0_scan = p78_prof_enabled().then(std::time::Instant::now);
     // `true` = leaf scan completed (or every promotable geometry already saw a non-opaque leaf);
     // `false` = unreadable/`taken` memory (fail closed: do NOT promote any geometry).
     let complete = LEAF_BUF.with_borrow_mut(|bytes| {
@@ -10574,6 +10590,10 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64, geom
         }
         true
     });
+    if let Some(t) = t0_scan {
+        P78_RT_PROF.tier0_scan_calls.fetch_add(1, Ordering::Relaxed);
+        P78_RT_PROF.tier0_scan_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     if !complete {
         return;
     }
@@ -14900,6 +14920,30 @@ struct P78RtProf {
     g_vb_ns: AtomicU64,
     g_ib_ns: AtomicU64,
     g_insp_ns: AtomicU64,
+    rj_calls: AtomicU64,
+    rj_total_ns: AtomicU64,
+    rj_decode_ns: AtomicU64,
+    rj_tlas_ns: AtomicU64,
+    rj_prealloc_ns: AtomicU64,
+    rj_map_ns: AtomicU64,
+    rj_omm_ns: AtomicU64,
+    rj_lease_ns: AtomicU64,
+    rj_scratch_ns: AtomicU64,
+    rj_copies_ns: AtomicU64,
+    rj_build_ns: AtomicU64,
+    rj_post_ns: AtomicU64,
+    tl_live_ns: AtomicU64,
+    tl_holds_ns: AtomicU64,
+    tl_emit_ns: AtomicU64,
+    tl_fb_calls: AtomicU64,
+    tl_fb_ns: AtomicU64,
+    ar_prefrees_ns: AtomicU64,
+    ar_withlist_ns: AtomicU64,
+    ar_rj_ns: AtomicU64,
+    ar_after_ns: AtomicU64,
+    ar_copy_ns: AtomicU64,
+    tier0_scan_calls: AtomicU64,
+    tier0_scan_ns: AtomicU64,
     wait_slow_calls: [AtomicU64; WAIT_KINDS],
     wait_slow_ns: [AtomicU64; WAIT_KINDS],
 }
@@ -14951,6 +14995,30 @@ static P78_RT_PROF: P78RtProf = P78RtProf {
     g_vb_ns: AtomicU64::new(0),
     g_ib_ns: AtomicU64::new(0),
     g_insp_ns: AtomicU64::new(0),
+    rj_calls: AtomicU64::new(0),
+    rj_total_ns: AtomicU64::new(0),
+    rj_decode_ns: AtomicU64::new(0),
+    rj_tlas_ns: AtomicU64::new(0),
+    rj_prealloc_ns: AtomicU64::new(0),
+    rj_map_ns: AtomicU64::new(0),
+    rj_omm_ns: AtomicU64::new(0),
+    rj_lease_ns: AtomicU64::new(0),
+    rj_scratch_ns: AtomicU64::new(0),
+    rj_copies_ns: AtomicU64::new(0),
+    rj_build_ns: AtomicU64::new(0),
+    rj_post_ns: AtomicU64::new(0),
+    tl_live_ns: AtomicU64::new(0),
+    tl_holds_ns: AtomicU64::new(0),
+    tl_emit_ns: AtomicU64::new(0),
+    tl_fb_calls: AtomicU64::new(0),
+    tl_fb_ns: AtomicU64::new(0),
+    ar_prefrees_ns: AtomicU64::new(0),
+    ar_withlist_ns: AtomicU64::new(0),
+    ar_rj_ns: AtomicU64::new(0),
+    ar_after_ns: AtomicU64::new(0),
+    ar_copy_ns: AtomicU64::new(0),
+    tier0_scan_calls: AtomicU64::new(0),
+    tier0_scan_ns: AtomicU64::new(0),
     wait_slow_calls: [const { AtomicU64::new(0) }; WAIT_KINDS],
     wait_slow_ns: [const { AtomicU64::new(0) }; WAIT_KINDS],
 };
@@ -15012,6 +15080,8 @@ fn maybe_log_p78_rt_prof() {
     let gin = P78_RT_PROF.g_insp_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let w_ms = |k: usize| P78_RT_PROF.wait_slow_ns[k].load(Ordering::Relaxed) as f64 / 1e6;
     let w_c = |k: usize| P78_RT_PROF.wait_slow_calls[k].load(Ordering::Relaxed);
+    let rj_c = P78_RT_PROF.rj_calls.load(Ordering::Relaxed);
+    let rj_ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
     let (trc_p, trc_w0, trc_w1) = buildq::trc_why_counts();
     tracing::info!(
         built_calls = bc,
@@ -15026,6 +15096,36 @@ fn maybe_log_p78_rt_prof() {
         sh_cache = format_args!("{sh_hits}/{sh_total} ({sh_pct:.1}%)"),
         jh_sub = format_args!("tlas={jh_tlas_ms:.1}ms read={jh_read_ms:.1}ms geom={jh_geom_ms:.1}ms hash={jh_hash_ms:.1}ms sh_miss={sh_miss_ms:.1}ms"),
         g_sub = format_args!("xf={gx:.1} hdr={gh:.1} vb={gv:.1} ib={gi:.1} insp={gin:.1}"),
+        rj_sub = format_args!(
+            "c={rj_c} tot={:.1} dec={:.1} tlas={:.1} pre={:.1} map={:.1} (omm={:.1} lease={:.1}) scr={:.1} cpy={:.1} bld={:.1} post={:.1}",
+            rj_ms(&P78_RT_PROF.rj_total_ns),
+            rj_ms(&P78_RT_PROF.rj_decode_ns),
+            rj_ms(&P78_RT_PROF.rj_tlas_ns),
+            rj_ms(&P78_RT_PROF.rj_prealloc_ns),
+            rj_ms(&P78_RT_PROF.rj_map_ns),
+            rj_ms(&P78_RT_PROF.rj_omm_ns),
+            rj_ms(&P78_RT_PROF.rj_lease_ns),
+            rj_ms(&P78_RT_PROF.rj_scratch_ns),
+            rj_ms(&P78_RT_PROF.rj_copies_ns),
+            rj_ms(&P78_RT_PROF.rj_build_ns),
+            rj_ms(&P78_RT_PROF.rj_post_ns),
+        ),
+        ar_sub = format_args!(
+            "prefree={:.1} wl={:.1} rj={:.1} after={:.1} copy={:.1} t0={}/{:.1}ms tl_live={:.1} tl_holds={:.1} tl_emit={:.1} tl_fb={}/{:.1}ms",
+            rj_ms(&P78_RT_PROF.ar_prefrees_ns),
+            rj_ms(&P78_RT_PROF.ar_withlist_ns),
+            rj_ms(&P78_RT_PROF.ar_rj_ns),
+            rj_ms(&P78_RT_PROF.ar_after_ns),
+            rj_ms(&P78_RT_PROF.ar_copy_ns),
+            P78_RT_PROF.tier0_scan_calls.load(Ordering::Relaxed),
+            rj_ms(&P78_RT_PROF.tier0_scan_ns),
+            rj_ms(&P78_RT_PROF.tl_live_ns),
+            rj_ms(&P78_RT_PROF.tl_holds_ns),
+            rj_ms(&P78_RT_PROF.tl_emit_ns),
+            P78_RT_PROF.tl_fb_calls.load(Ordering::Relaxed),
+            rj_ms(&P78_RT_PROF.tl_fb_ns),
+        ),
+        sg_sub = format_args!("{} omm_chunks={}", scene_graph::p78_sg_prof_summary(), omm::p78_omm_prof_summary()),
         rt_bnd = format_args!("{bnd_c}(u={bnd_u},ih={bnd_ih},nl={bnd_nl})/{bnd_tot:.1}ms mdei={bnd_mdei:.1} fresh={bnd_fresh:.1} close={bnd_close:.1} replay={bnd_replay:.1} pend={bnd_pend:.1} callers=[bnd={}/{:.1},trc={}/{:.1},oth={}/{:.1}] trc_why=[p={trc_p},w0={trc_w0},w1={trc_w1}]", bc_c(0), bc_ms(0), bc_c(1), bc_ms(1), bc_c(2), bc_ms(2)),
         sync_rec_calls = sc,
         sync_rec_ms = format_args!("{srec:.1}"),
@@ -15658,6 +15758,8 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                             }
                         }
                         let _rt_cpu_timer = RtCpuTimer(std::time::Instant::now());
+                        let p78_ar = p78_prof_enabled();
+                        let t_prefree = p78_ar.then(std::time::Instant::now);
                         let PoppedRecordJob { job, pre_posts, extra_cache_after, pre_frees } = popped;
                         for free in &pre_frees {
                             match free.payload {
@@ -15673,6 +15775,9 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                 }
                                 AsyncRecordPayload::Builds { .. } | AsyncRecordPayload::Copy { .. } => {}
                             }
+                        }
+                        if let Some(t) = t_prefree {
+                            P78_RT_PROF.ar_prefrees_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
                         let AsyncRecordJob { seq, ready, payload, post_dests } = job;
                         // Defer dropping `jobs` / `pre_posts` / `post_dests` / `pending` / `keeps`
@@ -15691,7 +15796,10 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                 pending_keeps,
                             } => {
                                 let ready = ready.expect("Builds carries Ready");
+                                let t_wl = p78_ar.then(std::time::Instant::now);
+                                let mut ar_rj_ns = 0u64;
                                 let recorded = buildq::with_list(&pending, |c| {
+                                    let t_rj = p78_ar.then(std::time::Instant::now);
                                     for run in build_runs(&mut jobs) {
                                         record_jobs(
                                             ready,
@@ -15703,10 +15811,19 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                             &copies,
                                         );
                                     }
+                                    if let Some(t) = t_rj {
+                                        ar_rj_ns = t.elapsed().as_nanos() as u64;
+                                    }
                                     if !copies.is_empty() {
                                         c.hold(Box::new(copies));
                                     }
                                 });
+                                if let Some(t) = t_wl {
+                                    let total_wl = t.elapsed().as_nanos() as u64;
+                                    P78_RT_PROF.ar_withlist_ns.fetch_add(total_wl, Ordering::Relaxed);
+                                    P78_RT_PROF.ar_rj_ns.fetch_add(ar_rj_ns, Ordering::Relaxed);
+                                }
+                                let t_after = p78_ar.then(std::time::Instant::now);
                                 if recorded.is_some() {
                                     if !pending_keeps.is_empty() {
                                         let tops = TOP_CACHE.read().unwrap_or_else(|e| e.into_inner());
@@ -15728,12 +15845,16 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                         put_built_keyed_buf(keyed);
                                     }
                                 }
+                                if let Some(t) = t_after {
+                                    P78_RT_PROF.ar_after_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                }
                                 drop_keeps = pending_keeps;
                                 drop_pending = Some(pending);
                                 Some(jobs)
                             }
                             AsyncRecordPayload::Copy { pending, dest, source, compact, size, placement, span } => {
                                 let ready = ready.expect("Copy carries Ready");
+                                let t_cp = p78_ar.then(std::time::Instant::now);
                                 let _ = buildq::with_list(&pending, |c| {
                                     record_copy(
                                         ready,
@@ -15748,6 +15869,9 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                         Some(&pending),
                                     );
                                 });
+                                if let Some(t) = t_cp {
+                                    P78_RT_PROF.ar_copy_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                }
                                 if source != dest {
                                     done_pair = ([dest, source], 2);
                                 } else {
@@ -16807,6 +16931,19 @@ fn record_jobs(
     if jobs.is_empty() {
         return false;
     }
+    let p78_rj = p78_prof_enabled();
+    let rj_t0 = p78_rj.then(std::time::Instant::now);
+    let rj_t_dec = rj_t0;
+    struct RjTotalGuard(Option<std::time::Instant>);
+    impl Drop for RjTotalGuard {
+        fn drop(&mut self) {
+            if let Some(t) = self.0 {
+                P78_RT_PROF.rj_calls.fetch_add(1, Ordering::Relaxed);
+                P78_RT_PROF.rj_total_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+    let _rj_total_guard = RjTotalGuard(rj_t0);
     let compute = compute_pending.is_some();
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     // `ID3D12GraphicsCommandList7` inherits `BuildRaytracingAccelerationStructure`
@@ -17449,6 +17586,10 @@ fn record_jobs(
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array (skipped when SM 6.10 Position Fetch or slim mode doesn't read copies: V2-Bug #006).
+    if let Some(t) = rj_t_dec {
+        P78_RT_PROF.rj_decode_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let rj_t_tlas = p78_rj.then(std::time::Instant::now);
     let skip_pos_slim = slim::skip_positions();
     let write_array = writes_position_arrays();
     // `W8C-1` (DXR 1.2 Hardware Opacity Micromaps): first-BLAS linkage fix
@@ -17529,12 +17670,21 @@ fn record_jobs(
                 let _zone = larp_tracy::zone!("rt::p78_retained_soa");
                 scene_graph::p78_retained_soa_sync_and_verify(job.dest, snap.as_slice());
             }
+            let t_tl_live = p78_rj.then(std::time::Instant::now);
             let live = cached_live.get_or_insert_with(live);
+            if let Some(t) = t_tl_live {
+                P78_RT_PROF.tl_live_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let t_tl_holds = p78_rj.then(std::time::Instant::now);
             let ref_blas = job.referenced_blas.take();
             let (holds, ranges) = live.holds_for(ref_blas.as_deref());
             if let Some(buf) = ref_blas {
                 put_ref_blas_buf(buf);
             }
+            if let Some(t) = t_tl_holds {
+                P78_RT_PROF.tl_holds_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let t_tl_emit = p78_rj.then(std::time::Instant::now);
             let Some(emitted) = ({
                 let _zone = larp_tracy::zone!("rt::scene_emit");
                 let emit_retained_or_legacy = || {
@@ -17594,8 +17744,14 @@ fn record_jobs(
                     emit_retained_or_legacy()
                 }
             }) else {
+                if let Some(t) = t_tl_emit {
+                    P78_RT_PROF.tl_emit_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 continue;
             };
+            if let Some(t) = t_tl_emit {
+                P78_RT_PROF.tl_emit_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             let slab_res = emitted.slab_resource();
             l.keep(slab_res);
             l.hold_if_first(emitted.slab_key(), || emitted.slab_hold());
@@ -17664,8 +17820,13 @@ fn record_jobs(
             sc.tables.push((k, emitted.desc_gpu_va, holds, ranges));
             continue;
         }
+        let tl_fb_t0 = p78_rj.then(std::time::Instant::now);
         let Some((out, mut recycle, init_state)) = take_transient_rt_io(u64::from(job.count) * 64, "ray tracing instances")
         else {
+            if let Some(t) = tl_fb_t0 {
+                P78_RT_PROF.tl_fb_calls.fetch_add(1, Ordering::Relaxed);
+                P78_RT_PROF.tl_fb_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             continue;
         };
         let live = cached_live.get_or_insert_with(live);
@@ -17839,6 +18000,10 @@ fn record_jobs(
         gpu_instance_tables += 1;
         sc.tables.push((k, out_gpu, holds, ranges));
         sc.written.push((out, recycle));
+        if let Some(t) = tl_fb_t0 {
+            P78_RT_PROF.tl_fb_calls.fetch_add(1, Ordering::Relaxed);
+            P78_RT_PROF.tl_fb_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
     }
     hold_vec(l, &mut held_arrays);
     let mut deferred_unpack = false;
@@ -17958,6 +18123,10 @@ fn record_jobs(
     // The builds (`sc.descs`, `sc.scratch_at`, `sc.writes`, `sc.tops`, `sc.built_resources`,
     // `sc.built_ptrs`, `sc.dropped_structures`, `sc.held_leases`, `sc.held_tlas_ranges` live
     // in TLS `scratch::Guard` so heap capacities are reused across calls).
+    if let Some(t) = rj_t_tlas {
+        P78_RT_PROF.rj_tlas_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let rj_t_pre = p78_rj.then(std::time::Instant::now);
     sc.descs.reserve(jobs.len());
     sc.scratch_at.reserve(jobs.len());
     let mut scratch_len = 0u64;
@@ -18070,6 +18239,10 @@ fn record_jobs(
     } else {
         Vec::new()
     };
+    if let Some(t) = rj_t_pre {
+        P78_RT_PROF.rj_prealloc_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let rj_t_map = p78_rj.then(std::time::Instant::now);
     {
         // Keep `MAP` locked across contiguous title-allocated jobs in steady state,
         // releasing cleanly whenever sparse-span growth, lazy `post_build`, rehydrate
@@ -18128,6 +18301,7 @@ fn record_jobs(
             )> = None;
             let mut ran_ada_omm_sync = false;
             let mut missed_omm_vbs: Vec<(u64, u64, u32)> = Vec::new();
+            let rj_t_omm = p78_rj.then(std::time::Instant::now);
             let has_hitrec = !job.top && omm_enabled && omm::has_hitrec_for_blas(job.dest);
             if !job.top
                 && omm_enabled
@@ -18339,6 +18513,10 @@ fn record_jobs(
                     }
                 }
             }
+            if let Some(t) = rj_t_omm {
+                P78_RT_PROF.rj_omm_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            let rj_t_lease = p78_rj.then(std::time::Instant::now);
             let info = job.info;
             let do_rehydrate_staging = needs_rehydrate_staging(job.rehydrate, compact_rehydrates, job);
             let mut in_place_rehydrate = false;
@@ -18390,6 +18568,9 @@ fn record_jobs(
                 }
             };
             let Some((resource, gpu, lease)) = destination else {
+                if let Some(t) = rj_t_lease {
+                    P78_RT_PROF.rj_lease_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 if job.leased {
                     REFIT[R_NO_LEASE].fetch_add(1, Ordering::Relaxed);
                 }
@@ -18399,6 +18580,9 @@ fn record_jobs(
                 }
                 continue;
             };
+            if let Some(t) = rj_t_lease {
+                P78_RT_PROF.rj_lease_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             // Earlier jobs in this batch have already published their entries. Keep the
             // decision and its replacement under the same lock, including after allocation (`#6887`).
             let mut span = job.span.take();
@@ -18897,6 +19081,10 @@ fn record_jobs(
         l.hold(Box::new(kept_overwritten));
     }
     retire_structures(&mut sc.dropped_structures);
+    if let Some(t) = rj_t_map {
+        P78_RT_PROF.rj_map_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let rj_t_scr = p78_rj.then(std::time::Instant::now);
     if sc.descs.is_empty() {
         if let Some(p) = compute_pending {
             note_instance_pool_write(
@@ -19280,6 +19468,10 @@ fn record_jobs(
     static RT_BUILDS_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     l.used_pipeline(*RT_BUILDS_PIPE.get_or_init(|| crate::host::intern_pipe_name("[layer: host ray-tracing builds]")));
     let has_writes = !sc.writes.is_empty();
+    if let Some(t) = rj_t_scr {
+        P78_RT_PROF.rj_scratch_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let rj_t_cpy = p78_rj.then(std::time::Instant::now);
     // The copies of the positions, from what the builds read.
     if has_writes {
         let decoded_buf = decoded_res.as_ref().map(|(b, res)| (*b, res));
@@ -19320,6 +19512,11 @@ fn record_jobs(
     }
     // Gate per-build zone splitting behind `cardzones::on()` (single relaxed byte load when off)
     // so Release runs without `LARP_CARD_TIMES` / Tracy / PIX markers pay zero extra cost.
+    if let Some(t) = rj_t_cpy {
+        P78_RT_PROF.rj_copies_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    let rj_t_bld = p78_rj.then(std::time::Instant::now);
+    let rj_t_post: Option<std::time::Instant>;
     let card_zones_on = crate::cardzones::on();
     let mut last_zone: Option<&'static str> = None;
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
@@ -19552,6 +19749,10 @@ fn record_jobs(
         if built_in_batch != 0 {
             crate::hitch::add_rt_built(built_in_batch);
         }
+        if let Some(t) = rj_t_bld {
+            P78_RT_PROF.rj_build_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        rj_t_post = p78_rj.then(std::time::Instant::now);
         // Post-build ordering:
         // - `LARP_RT_PARALLEL_BUILDS`: defer post-build barrier on `l` so back-to-back
         //   same-level calls overlap on the GPU (settled before any other command).
@@ -19678,6 +19879,9 @@ fn record_jobs(
         }
     }
     drop(omm_pins);
+    if let Some(t) = rj_t_post {
+        P78_RT_PROF.rj_post_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     passes
 }
 

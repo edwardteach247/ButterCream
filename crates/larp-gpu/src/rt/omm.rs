@@ -1491,6 +1491,7 @@ unsafe impl Send for OmmLink {}
 unsafe impl Sync for OmmLink {}
 
 static OMMS: Mutex<Option<HashMap<(u64, u32), OmmLink>>> = Mutex::new(None);
+static OMMS_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Links (or clears) a baked `OmmLink` for `(dest, geometry)`.
 pub(crate) fn link_omm(dest: u64, geometry: u32, link: Option<OmmLink>) {
@@ -1505,10 +1506,14 @@ pub(crate) fn link_omm(dest: u64, geometry: u32, link: Option<OmmLink>) {
             map.remove(&(dest, geometry));
         }
     }
+    OMMS_LEN.store(map.len(), Ordering::Release);
 }
 
 /// Returns a cloned `OmmLink` linked to `(dest, geometry)`, if any.
 pub(crate) fn omm_of(dest: u64, geometry: u32) -> Option<OmmLink> {
+    if OMMS_LEN.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let guard = OMMS.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_ref()?.get(&(dest, geometry)).cloned()
 }
@@ -1522,6 +1527,9 @@ pub(crate) fn has_omm(dest: u64, geometry: u32) -> bool {
 /// Clears all linked OMM entries for evicted/destroyed BLAS `dest` (keeping
 /// retired links alive inside `retired` until GPU work finishes if needed).
 pub(crate) fn take_blas_omms(dest: u64, retired: &mut Vec<OmmLink>) {
+    if OMMS_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut guard = OMMS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_mut() else { return };
     let keys: Vec<(u64, u32)> = map.keys().copied().filter(|&(d, _)| d == dest).collect();
@@ -1530,11 +1538,12 @@ pub(crate) fn take_blas_omms(dest: u64, retired: &mut Vec<OmmLink>) {
             retired.push(l);
         }
     }
+    OMMS_LEN.store(map.len(), Ordering::Release);
 }
 
 /// Moves linked OMM entries when a BLAS is copied/compacted from `from` to `to`.
 pub(crate) fn move_blas_omms(from: u64, to: u64) {
-    if from == to {
+    if from == to || OMMS_LEN.load(Ordering::Acquire) == 0 {
         return;
     }
     let mut guard = OMMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1545,6 +1554,7 @@ pub(crate) fn move_blas_omms(from: u64, to: u64) {
             map.insert((to, g), v);
         }
     }
+    OMMS_LEN.store(map.len(), Ordering::Release);
 }
 
 /// Where an [`AlphaSource`] capture originated.
@@ -1854,9 +1864,22 @@ struct RegisteredSource {
 
 static SOURCES: Mutex<Option<HashMap<(u64, u32), RegisteredSource>>> = Mutex::new(None);
 
+const SPAN_CHUNK_MAX: usize = 128;
+
+struct SpanChunk {
+    min_start: u64,
+    max_end: u64,
+    prefix_max_end: u64,
+    /// Sorted by `start`: `(start, end, key, pos_stride)`.
+    entries: Vec<(u64, u64, u64, u32)>,
+}
+
 struct VertexRegistry {
     map: HashMap<u64, AlphaSource>,
     spans: BTreeMap<u64, (u64, u64, u32)>,
+    /// Chunked sorted span index with per-chunk `prefix_max_end`.
+    /// Updates touch one <=128-entry chunk (~100 ns) with zero full 16k-entry rebuilds.
+    span_chunks: Vec<SpanChunk>,
     order: VecDeque<u64>,
     pending_rebuilds: VecDeque<u64>,
     pending_set: HashSet<u64>,
@@ -1867,14 +1890,152 @@ impl VertexRegistry {
         Self {
             map: HashMap::new(),
             spans: BTreeMap::new(),
+            span_chunks: Vec::new(),
             order: VecDeque::new(),
             pending_rebuilds: VecDeque::new(),
             pending_set: HashSet::new(),
         }
     }
+
+    #[inline]
+    fn recompute_chunk_prefixes(&mut self, from: usize) {
+        let mut running = if from == 0 {
+            0
+        } else {
+            self.span_chunks[from - 1].prefix_max_end
+        };
+        for chunk in &mut self.span_chunks[from..] {
+            if chunk.max_end > running {
+                running = chunk.max_end;
+            }
+            chunk.prefix_max_end = running;
+        }
+    }
+
+    fn span_index_upsert(&mut self, start: u64, end: u64, key: u64, pos_stride: u32) {
+        if self.span_chunks.is_empty() {
+            self.span_chunks.push(SpanChunk {
+                min_start: start,
+                max_end: end,
+                prefix_max_end: end,
+                entries: vec![(start, end, key, pos_stride)],
+            });
+            return;
+        }
+        let ci = self
+            .span_chunks
+            .partition_point(|c| c.min_start <= start)
+            .saturating_sub(1);
+        let chunk = &mut self.span_chunks[ci];
+        let old_max = chunk.max_end;
+        match chunk.entries.binary_search_by_key(&start, |e| e.0) {
+            Ok(ei) => {
+                let prev = chunk.entries[ei];
+                if prev == (start, end, key, pos_stride) {
+                    return;
+                }
+                chunk.entries[ei] = (start, end, key, pos_stride);
+                if end >= chunk.max_end {
+                    chunk.max_end = end;
+                } else if prev.1 == old_max {
+                    chunk.max_end = chunk.entries.iter().map(|e| e.1).max().unwrap_or(0);
+                }
+            }
+            Err(ei) => {
+                chunk.entries.insert(ei, (start, end, key, pos_stride));
+                if start < chunk.min_start {
+                    chunk.min_start = start;
+                }
+                if end > chunk.max_end {
+                    chunk.max_end = end;
+                }
+            }
+        }
+        let new_max = chunk.max_end;
+        if chunk.entries.len() > SPAN_CHUNK_MAX {
+            let mid = chunk.entries.len() / 2;
+            let right_entries = chunk.entries.split_off(mid);
+            let left_max = chunk.entries.iter().map(|e| e.1).max().unwrap_or(0);
+            let right_min = right_entries[0].0;
+            let right_max = right_entries.iter().map(|e| e.1).max().unwrap_or(0);
+            chunk.max_end = left_max;
+            let right = SpanChunk {
+                min_start: right_min,
+                max_end: right_max,
+                prefix_max_end: 0,
+                entries: right_entries,
+            };
+            self.span_chunks.insert(ci + 1, right);
+            self.recompute_chunk_prefixes(ci);
+        } else if new_max != old_max {
+            self.recompute_chunk_prefixes(ci);
+        }
+    }
+
+    fn span_index_remove(&mut self, start: u64) {
+        if self.span_chunks.is_empty() {
+            return;
+        }
+        let ci = self
+            .span_chunks
+            .partition_point(|c| c.min_start <= start)
+            .saturating_sub(1);
+        let (removed_empty, max_changed) = {
+            let chunk = &mut self.span_chunks[ci];
+            let Ok(ei) = chunk.entries.binary_search_by_key(&start, |e| e.0) else {
+                return;
+            };
+            let prev = chunk.entries.remove(ei);
+            if chunk.entries.is_empty() {
+                (true, true)
+            } else {
+                if ei == 0 {
+                    chunk.min_start = chunk.entries[0].0;
+                }
+                let old_max = chunk.max_end;
+                if prev.1 == old_max {
+                    chunk.max_end = chunk.entries.iter().map(|e| e.1).max().unwrap_or(0);
+                }
+                (false, chunk.max_end != old_max)
+            }
+        };
+        if removed_empty {
+            self.span_chunks.remove(ci);
+            if ci < self.span_chunks.len() {
+                self.recompute_chunk_prefixes(ci);
+            }
+        } else if max_changed {
+            self.recompute_chunk_prefixes(ci);
+        }
+    }
+
+    #[inline]
+    fn find_first_span(&self, va: u64) -> Option<(u64, u64)> {
+        let upper = self.span_chunks.partition_point(|c| c.min_start <= va);
+        for chunk in self.span_chunks[..upper].iter().rev() {
+            if chunk.prefix_max_end <= va {
+                break;
+            }
+            if chunk.max_end <= va {
+                continue;
+            }
+            let e_upper = chunk.entries.partition_point(|e| e.0 <= va);
+            for &(start, end, _, _) in chunk.entries[..e_upper].iter().rev() {
+                if va < end {
+                    return Some((start, end));
+                }
+            }
+        }
+        None
+    }
 }
 
+static OMM_SPAN_CHUNKS_WALKED: AtomicU64 = AtomicU64::new(0);
 static VERTEX_SOURCES: Mutex<Option<VertexRegistry>> = Mutex::new(None);
+
+pub(super) fn p78_omm_prof_summary() -> u64 {
+    OMM_SPAN_CHUNKS_WALKED.load(Ordering::Relaxed)
+}
 
 struct BakeCounts {
     dispatched: AtomicU64,
@@ -3406,29 +3567,45 @@ fn insert_vertex_span_locked(
     let span_end = key_va.saturating_add(span_bytes);
     if reg.map.get(&key_va).is_some_and(|cur| cur.generation == source.generation) {
         if span_bytes > 0 {
+            let mut updated = None;
             reg.spans
                 .entry(key_va)
                 .and_modify(|cur| {
-                    cur.0 = cur.0.max(span_end);
-                    if cur.2 == 0 && pos_stride > 0 {
-                        cur.2 = pos_stride;
+                    let next_end = cur.0.max(span_end);
+                    let next_stride = if cur.2 == 0 && pos_stride > 0 { pos_stride } else { cur.2 };
+                    if next_end != cur.0 || next_stride != cur.2 {
+                        cur.0 = next_end;
+                        cur.2 = next_stride;
+                        updated = Some(*cur);
                     }
                 })
-                .or_insert((span_end, key_va, pos_stride));
+                .or_insert_with(|| {
+                    let v = (span_end, key_va, pos_stride);
+                    updated = Some(v);
+                    v
+                });
+            if let Some((end, key, stride)) = updated {
+                reg.span_index_upsert(key_va, end, key, stride);
+            }
         }
         return false;
     }
     let is_new = !reg.map.contains_key(&key_va);
     reg.map.insert(key_va, source);
     if span_bytes > 0 {
-        reg.spans.insert(key_va, (span_end, key_va, pos_stride));
+        let next = (span_end, key_va, pos_stride);
+        if reg.spans.insert(key_va, next) != Some(next) {
+            reg.span_index_upsert(key_va, span_end, key_va, pos_stride);
+        }
     }
     if is_new {
         reg.order.push_back(key_va);
         while reg.map.len() > MAX_VERTEX_SOURCES {
             if let Some(old) = reg.order.pop_front() {
                 reg.map.remove(&old);
-                reg.spans.remove(&old);
+                if reg.spans.remove(&old).is_some() {
+                    reg.span_index_remove(old);
+                }
             } else {
                 break;
             }
@@ -3592,40 +3769,58 @@ pub(crate) fn source_for_vertex_checked(
         return MatchResult::Hit(exact.clone());
     }
     let mut saw_covering_span = false;
-    for (&start, &(end, key, pos_stride)) in reg.spans.range(..=sys_vb).rev() {
-        if sys_vb >= end {
+    let p78_omm = super::p78_prof_enabled();
+    let mut chunks_walked = 0u64;
+    let upper = reg.span_chunks.partition_point(|c| c.min_start <= sys_vb);
+    for chunk in reg.span_chunks[..upper].iter().rev() {
+        if chunk.prefix_max_end <= sys_vb {
+            break;
+        }
+        if p78_omm {
+            chunks_walked += 1;
+        }
+        if chunk.max_end <= sys_vb {
             continue;
         }
-        let Some(mut src) = reg.map.get(&key).cloned() else {
-            continue;
-        };
-        saw_covering_span = true;
-        let eff_pos_stride = if pos_stride > 0 { pos_stride } else { blas_pos_stride };
-        if header_va != Some(start) && eff_pos_stride > 0 && src.uv_stride > 0 {
-            let vertex_delta = (sys_vb - start) / u64::from(eff_pos_stride);
-            let Some(uv_byte_delta) = vertex_delta.checked_mul(u64::from(src.uv_stride)) else {
-                continue;
-            };
-            let Some(remaining) = src.uv_buf_bytes.checked_sub(uv_byte_delta) else {
-                continue;
-            };
-            if remaining < u64::from(src.uv_stride) {
+        let e_upper = chunk.entries.partition_point(|e| e.0 <= sys_vb);
+        for &(start, end, key, pos_stride) in chunk.entries[..e_upper].iter().rev() {
+            if sys_vb >= end {
                 continue;
             }
-            let Some(new_uv_va) = src.uv_gpu_va.checked_add(uv_byte_delta) else {
+            let Some(mut src) = reg.map.get(&key).cloned() else {
                 continue;
             };
-            if let Some((_, ref mut title_va)) = src.uv_refresh {
-                let Some(new_title_va) = title_va.checked_add(uv_byte_delta) else {
+            saw_covering_span = true;
+            let eff_pos_stride = if pos_stride > 0 { pos_stride } else { blas_pos_stride };
+            if header_va != Some(start) && eff_pos_stride > 0 && src.uv_stride > 0 {
+                let vertex_delta = (sys_vb - start) / u64::from(eff_pos_stride);
+                let Some(uv_byte_delta) = vertex_delta.checked_mul(u64::from(src.uv_stride)) else {
                     continue;
                 };
-                *title_va = new_title_va;
+                let Some(remaining) = src.uv_buf_bytes.checked_sub(uv_byte_delta) else {
+                    continue;
+                };
+                if remaining < u64::from(src.uv_stride) {
+                    continue;
+                }
+                let Some(new_uv_va) = src.uv_gpu_va.checked_add(uv_byte_delta) else {
+                    continue;
+                };
+                if let Some((_, ref mut title_va)) = src.uv_refresh {
+                    let Some(new_title_va) = title_va.checked_add(uv_byte_delta) else {
+                        continue;
+                    };
+                    *title_va = new_title_va;
+                }
+                src.uv_gpu_va = new_uv_va;
+                src.uv_buf_bytes = remaining;
             }
-            src.uv_gpu_va = new_uv_va;
-            src.uv_buf_bytes = remaining;
+            BAKE_COUNTS.match_hit.fetch_add(1, Ordering::Relaxed);
+            return MatchResult::Hit(src);
         }
-        BAKE_COUNTS.match_hit.fetch_add(1, Ordering::Relaxed);
-        return MatchResult::Hit(src);
+    }
+    if p78_omm && chunks_walked != 0 {
+        OMM_SPAN_CHUNKS_WALKED.fetch_add(chunks_walked, Ordering::Relaxed);
     }
     let (misses, reason) = if saw_covering_span {
         let span_uv = BAKE_COUNTS.match_miss_span_uv.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3673,11 +3868,7 @@ pub(crate) fn vertex_span_for(vertex_va: u64) -> Option<(u64, u64)> {
     let key_va = crate::pieces::system_va(vertex_va);
     let guard = VERTEX_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
     let reg = guard.as_ref()?;
-    reg.spans
-        .range(..=key_va)
-        .rev()
-        .find(|&(_, &(end, _, _))| key_va < end)
-        .map(|(&start, &(end, _, _))| (start, end))
+    reg.find_first_span(key_va)
 }
 
 #[derive(Clone, Copy)]
