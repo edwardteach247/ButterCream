@@ -37,10 +37,11 @@ pub(super) struct Slim {
 }
 
 /// `LARP_RT_REHYDRATE_SLIM`'s value: unset/empty auto-gates `compact` on `low_vram` (`<= 10 GiB`)
-/// cards where saving ~200-980 MB of static BLAS VRAM prevents WDDM thrash, and `off` on
-/// `> 10 GiB` cards where async compaction adds `+3.35 GB` host WS and mid-tour 32 MiB slab
-/// `create_heap` stalls (Bucket 3 VRAM-tier gate); `0` or `off` disables; `1`, `on` or `both`
-/// enables both; else the words `compact` and `positions` (joined by `,` or `+`).
+/// cards where saving ~200-980 MB of static BLAS VRAM prevents WDDM thrash — excluding Blackwell
+/// and non-RX-6000/7000 AMD (matching [`rehydrate_compact_for`] / [`title_spill_compact_for`],
+/// `#4149/#4322`) — and `off` on `> 10 GiB` cards where async compaction adds `+3.35 GB` host WS
+/// and mid-tour 32 MiB slab `create_heap` stalls (Bucket 3 VRAM-tier gate); `0` or `off` disables;
+/// `1`, `on` or `both` enables both; else the words `compact` and `positions` (joined by `,` or `+`).
 fn parse(text: Option<&str>, low_vram: bool) -> Result<Slim, String> {
     let text = text.map(str::trim).unwrap_or_default();
     match text {
@@ -60,13 +61,41 @@ fn parse(text: Option<&str>, low_vram: bool) -> Result<Slim, String> {
     Ok(slim)
 }
 
-/// The switch, read once.
+/// Whether unset/empty `LARP_RT_REHYDRATE_SLIM` auto-enables `compact`:
+/// `low_vram` (`<= 10 GiB`), not Blackwell, and either non-AMD or discrete RX 6000/7000
+/// (matching [`rehydrate_compact_for`] and [`title_spill_compact_for`], `#4149/#4322`).
+#[inline]
+const fn auto_compact_for(
+    low_vram: bool,
+    is_amd: bool,
+    is_rx_6000_7000: bool,
+    is_blackwell: bool,
+) -> bool {
+    low_vram && (!is_amd || is_rx_6000_7000) && !is_blackwell
+}
+
+/// The switch, read once after `Host` is initialized so Blackwell/AMD exclusions apply.
 pub(super) fn slim() -> Slim {
     static SLIM: OnceLock<Slim> = OnceLock::new();
+    if let Some(&s) = SLIM.get() {
+        return s;
+    }
+    let text = std::env::var("LARP_RT_REHYDRATE_SLIM").ok();
+    let trimmed = text.as_deref().map(str::trim).unwrap_or_default();
+    let low = crate::cardmem::low_vram();
+    let Some(host) = crate::host::host_if_initialized() else {
+        // Do not latch before `Host` init so early queries cannot bypass Blackwell/AMD guards.
+        if trimmed.is_empty() {
+            return Slim::default();
+        }
+        return parse(text.as_deref(), false).unwrap_or_default();
+    };
+    let is_amd = host.is_amd();
+    let is_rx_6000_7000 = is_discrete_rx_6000_or_7000(is_amd, host.device_id(), crate::host::on_wine());
+    let is_blackwell = !crate::host::on_wine() && host.is_nvidia_blackwell();
+    let auto_compact = auto_compact_for(low, is_amd, is_rx_6000_7000, is_blackwell);
     *SLIM.get_or_init(|| {
-        let text = std::env::var("LARP_RT_REHYDRATE_SLIM").ok();
-        let low = crate::cardmem::low_vram();
-        let slim = parse(text.as_deref(), low).unwrap_or_else(|bad| {
+        let slim = parse(text.as_deref(), auto_compact).unwrap_or_else(|bad| {
             tracing::warn!("LARP_RT_REHYDRATE_SLIM={bad} is not 0, compact, positions or 1; off");
             Slim::default()
         });
@@ -75,8 +104,20 @@ pub(super) fn slim() -> Slim {
                 compact = slim.compact,
                 positions = slim.positions,
                 low_vram = low,
+                auto_compact,
+                is_amd,
+                is_rx_6000_7000,
+                is_blackwell,
                 "LARP_RT_REHYDRATE_SLIM: rehydrated bottom levels compacted once built (compact), copies of positions \
                  left out while no replacement in use reads them (positions)"
+            );
+        } else if low && trimmed.is_empty() && (is_blackwell || (is_amd && !is_rx_6000_7000)) {
+            tracing::info!(
+                low_vram = low,
+                is_amd,
+                is_rx_6000_7000,
+                is_blackwell,
+                "LARP_RT_REHYDRATE_SLIM: auto compact skipped on excluded GPU (Blackwell/RDNA4/APU, #4149/#4322)"
             );
         }
         if !compact_active_for(slim.compact, rehydrate_compact_enabled()) {
@@ -1184,6 +1225,22 @@ pub(super) fn second() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_compact_excludes_blackwell_and_non_6000_7000_amd() {
+        let compact_only = Slim { compact: true, positions: false };
+        assert!(!auto_compact_for(false, false, false, false));
+        assert!(!auto_compact_for(false, true, true, false));
+        assert!(auto_compact_for(true, false, false, false));
+        assert!(auto_compact_for(true, true, true, false));
+        assert!(!auto_compact_for(true, false, false, true)); // 8 GB Blackwell (RTX 5060/5060 Ti)
+        assert!(!auto_compact_for(true, true, false, false)); // RDNA 1 / RDNA 4 / APU
+        assert_eq!(parse(None, auto_compact_for(true, false, false, true)), Ok(Slim::default()));
+        assert_eq!(parse(Some(""), auto_compact_for(true, true, false, false)), Ok(Slim::default()));
+        assert_eq!(parse(Some("compact"), auto_compact_for(true, false, false, true)), Ok(compact_only));
+        assert_eq!(parse(None, auto_compact_for(true, false, false, false)), Ok(compact_only));
+        assert_eq!(parse(None, auto_compact_for(true, true, true, false)), Ok(compact_only));
+    }
 
     #[test]
     fn rehydrate_slim_switch_parses_values() {
