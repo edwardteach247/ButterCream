@@ -724,6 +724,7 @@ pub fn resetting() {
     crate::rrspec::reset();
     bump_rr_hold_reset();
     let asked = asked_for();
+    crate::dlssfg::on_upscaler_switching(upscaler_of(asked) == OWN);
     if matches!(upscaler_of(asked), DLSS | DLSS_RR) {
         crate::rr::reset_guides(None);
     } else {

@@ -312,6 +312,22 @@ pub(crate) fn should_release_off_resources(next: Option<Generator>, own_mb: u32)
     !(retain_when_off(next) && own_mb >= SMALL_CARD_MB)
 }
 
+/// Decides whether an upscaler mode switch during frame reset should reclaim
+/// precreated / stopped FG side resources before alias-pool allocations (`W37-B19`).
+#[inline]
+pub(crate) fn should_release_on_switch(to_native: bool, own_mb: u32, over_target: bool) -> bool {
+    over_target || (to_native && should_release_off_resources(None, own_mb))
+}
+
+/// Releases cached precreated / stopped FG side resources before reset alias
+/// pools allocate when switching to native or while over VRAM target (`W37-B19`).
+pub(crate) fn on_upscaler_switching(to_native: bool) {
+    if should_release_on_switch(to_native, crate::vendor::own_mb(), crate::cardmem::over_target()) {
+        clear_precreated();
+        release_stopped_skodar_side();
+    }
+}
+
 /// Whether Streamline/DLSS frame generation is requested (`W16A-11 #12`, #4897).
 #[allow(dead_code)]
 pub(crate) fn dlss_wanted() -> bool {
@@ -7558,6 +7574,10 @@ mod fg_mv_and_generation_tests {
         assert!(should_release_off_resources(Some(Generator::Skodar), 0));
         assert!(should_release_off_resources(Some(Generator::Fsr), 16 * 1024));
         assert!(should_release_off_resources(None, 16 * 1024));
+        assert!(super::should_release_on_switch(true, 16 * 1024, false));
+        assert!(super::should_release_on_switch(false, 16 * 1024, true));
+        assert!(!super::should_release_on_switch(false, 16 * 1024, false));
+        assert!(super::should_release_on_switch(true, SMALL_CARD_MB - 1, false));
         if let Some(timer) = PacerTimer::new() {
             timer.wake();
             let far = Instant::now() + Duration::from_secs(5);

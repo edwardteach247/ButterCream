@@ -6345,9 +6345,6 @@ fn read_back(
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
     }
-    if (x, y, z) != (0, 0, 0) {
-        return Err("a destination corner other than the footprint's");
-    }
     let host = crate::host::host().ok_or("no host")?;
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     let extent = if host_box.is_some() {
@@ -6371,12 +6368,20 @@ fn read_back(
         let format = unsafe { texture.GetDesc() }.Format.0 as u32;
         (format, extent)
     });
-    let (footprint, size, layout) = dst
+    let (footprint, size, dst_offset, layout) = dst
         .footprint
-        .host_rows(source_box_layout)
-        .ok_or("an unsupported readback format or footprint")?;
+        .host_rows_at([x, y, z], source_box_layout)
+        .ok_or("an unsupported readback format, corner, or footprint")?;
     let bytes = layout.title_bytes as u64;
-    let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    let data = buffer_range(
+        dst.resource,
+        dst.footprint
+            .offset
+            .checked_add(dst_offset)
+            .ok_or("a destination outside its buffer")?,
+        bytes,
+    )
+    .ok_or("a destination outside its buffer")?;
     // A buffer object of `crate::bufobj`'s class there leaves it: the texels
     // go to title memory.
     crate::bufobj::destination(data as usize, bytes as usize);
@@ -6385,11 +6390,22 @@ fn read_back(
     // placed footprint; else not made (said once).
     let owned = if crate::regions::owned(data as usize, bytes as usize) {
         use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        let full_bytes = dst.footprint.bytes().ok_or("an unsupported readback format or footprint")?;
+        let full_data = buffer_range(dst.resource, dst.footprint.offset, full_bytes)
+            .ok_or("a destination outside its buffer")?;
         let mut title = dst.footprint;
         title.offset = 0;
-        let copy = crate::shadow::find(data as u64, bytes).filter(|s| s.left(data as u64) >= bytes);
+        let copy = crate::shadow::find(full_data as u64, full_bytes)
+            .filter(|s| s.left(full_data as u64) >= full_bytes);
+        let geom_ok = if (x, y, z) == (0, 0, 0) {
+            title == footprint
+        } else {
+            title.same_pitch_and_format(&footprint)
+        };
         let Some(copy) = copy.filter(|c| {
-            title == footprint && c.offset(data as u64).is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
+            geom_ok
+                && c.offset(full_data as u64)
+                    .is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT))
         }) else {
             crate::regions::refused(crate::regions::Refused::ReadBack, data as usize, bytes as usize);
             return Err("into memory the GPU owns, with rows or an offset the host cannot copy to");
@@ -6398,7 +6414,7 @@ fn read_back(
         copy.gpu_writes(list, data as u64, bytes);
         #[cfg(feature = "diagnostics")]
         crate::regions::on_card(data as usize, 0, bytes as usize);
-        title.offset = copy.offset(data as u64);
+        title.offset = copy.offset(full_data as u64);
         Some((copy.buffer.clone(), title))
     } else {
         None
@@ -6424,11 +6440,11 @@ fn read_back(
         list.mark_gpu_work();
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
-        // footprint lies in the copy (checked above); the box is the
+        // footprint and `(x, y, z)` lie in the copy (checked above); the box is the
         // title's.
         unsafe {
             list.list
-                .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+                .CopyTextureRegion((&raw const to).cast(), x, y, z, (&raw const from).cast(), host_box)
         };
         if !back_from_copy.is_empty() {
             list.keep(texture);

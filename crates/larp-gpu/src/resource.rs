@@ -1304,21 +1304,43 @@ impl PlacedFootprint {
             .checked_add(last)
     }
 
-    /// For a read back through a host buffer: sizes the host footprint to the
+    /// True when both footprints share the same DXGI format and row pitch.
+    #[inline]
+    pub(crate) fn same_pitch_and_format(&self, other: &Self) -> bool {
+        self.format == other.format && self.row_pitch == other.row_pitch
+    }
+
+    /// For a read back through a host buffer at `(0, 0, 0)`: sizes the host footprint to the
     /// copied `source_box` (when formats share block geometry) while keeping the
     /// title's row and slice pitches in [`ReadBackLayout`] (`08-victory-xmem 00d72dd`).
     pub(crate) fn host_rows(
         &self,
         source_box: Option<(u32, [u32; 3])>,
     ) -> Option<(PlacedFootprint, u64, ReadBackLayout)> {
+        let (host, size, _dst_offset, layout) = self.host_rows_at([0, 0, 0], source_box)?;
+        Some((host, size, layout))
+    }
+
+    /// For a read back through a host buffer at block-aligned destination corner
+    /// `dst_origin = [x, y, z]`: sizes the host footprint to the copied `source_box`
+    /// (when formats share block geometry), validates bounds with checked arithmetic,
+    /// and returns `(host_footprint, host_bytes, title_byte_offset, layout)` (`W37-A07`).
+    pub(crate) fn host_rows_at(
+        &self,
+        dst_origin: [u32; 3],
+        source_box: Option<(u32, [u32; 3])>,
+    ) -> Option<(PlacedFootprint, u64, u64, ReadBackLayout)> {
         let (block_bytes, block_w, block_h) = texel_block(self.format)?;
         let [width, height, depth] = source_box
             .filter(|&(format, _)| texel_block(format) == Some((block_bytes, block_w, block_h)))
             .map_or([self.width, self.height, self.depth], |(_, extent)| extent);
+        let [x, y, z] = dst_origin;
         if [width, height, depth].contains(&0)
-            || width > self.width
-            || height > self.height
-            || depth > self.depth
+            || !u64::from(x).is_multiple_of(block_w)
+            || !u64::from(y).is_multiple_of(block_h)
+            || x.checked_add(width).is_none_or(|end| end > self.width)
+            || y.checked_add(height).is_none_or(|end| end > self.height)
+            || z.checked_add(depth).is_none_or(|end| end > self.depth)
         {
             return None;
         }
@@ -1329,10 +1351,18 @@ impl PlacedFootprint {
         if title_pitch < row {
             return None;
         }
+        let x_bytes = u64::from(x)
+            .checked_div(block_w)?
+            .checked_mul(block_bytes)?;
+        let y_blocks = u64::from(y).checked_div(block_h)?;
         let slices = depth as usize;
         let host_pitch = row.max(1).checked_next_multiple_of(256)?;
         let size = host_pitch.checked_mul(rows)?.checked_mul(slices)?;
         let title_slice_pitch = title_pitch.checked_mul(title_rows)?;
+        let dst_offset = u64::from(z)
+            .checked_mul(u64::try_from(title_slice_pitch).ok()?)?
+            .checked_add(y_blocks.checked_mul(u64::try_from(title_pitch).ok()?)?)?
+            .checked_add(x_bytes)?;
         let title_bytes = title_slice_pitch
             .checked_mul(slices - 1)?
             .checked_add(title_pitch.checked_mul(rows - 1)?)?
@@ -1354,7 +1384,7 @@ impl PlacedFootprint {
             title_pitch,
             title_slice_pitch,
         };
-        Some((host, size as u64, layout))
+        Some((host, size as u64, dst_offset, layout))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
@@ -6342,6 +6372,49 @@ mod copyable_footprints_tests {
             assert_eq!(host.row_pitch, 256);
             assert_eq!((size, layout.row, layout.rows, layout.title_pitch), (256 * 3, 12, 3, 256));
         }
+    }
+
+    #[test]
+    fn host_rows_at_supports_nonzero_corners_and_bounds_checks() {
+        let dst = PlacedFootprint {
+            offset: 0,
+            format: 28, // R8G8B8A8_UNORM (4 B, 1x1)
+            width: 16,
+            height: 8,
+            depth: 2,
+            row_pitch: 256,
+        };
+        let (host, size, dst_off, layout) = dst
+            .host_rows_at([4, 2, 1], Some((28, [6, 3, 1])))
+            .expect("valid nonzero corner");
+        assert_eq!((host.width, host.height, host.depth, host.row_pitch), (6, 3, 1, 256));
+        assert_eq!(size, 256 * 3);
+        assert_eq!(dst_off, (256 * 8) + (256 * 2) + (4 * 4));
+        assert_eq!((layout.row, layout.rows, layout.depth), (24, 3, 1));
+        assert_eq!(layout.title_bytes, 256 * 2 + 24);
+
+        // Out-of-bounds corner + extent rejected.
+        assert!(dst.host_rows_at([12, 0, 0], Some((28, [6, 1, 1]))).is_none());
+        assert!(dst.host_rows_at([0, 6, 0], Some((28, [1, 3, 1]))).is_none());
+        assert!(dst.host_rows_at([0, 0, 2], Some((28, [1, 1, 1]))).is_none());
+        assert!(dst.host_rows_at([u32::MAX, 0, 0], Some((28, [2, 1, 1]))).is_none());
+
+        // Block-compressed corner alignment (BC1 = 71, 4x4 blocks).
+        let bc = PlacedFootprint {
+            offset: 0,
+            format: 71,
+            width: 16,
+            height: 16,
+            depth: 1,
+            row_pitch: 256,
+        };
+        assert!(bc.host_rows_at([2, 0, 0], Some((71, [4, 4, 1]))).is_none());
+        assert!(bc.host_rows_at([0, 2, 0], Some((71, [4, 4, 1]))).is_none());
+        let (_, _, bc_off, bc_layout) = bc
+            .host_rows_at([4, 4, 0], Some((71, [8, 4, 1])))
+            .expect("aligned bc corner");
+        assert_eq!(bc_off, 256 + 8);
+        assert_eq!((bc_layout.row, bc_layout.rows), (16, 1));
     }
 
     #[test]
