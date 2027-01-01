@@ -3076,6 +3076,25 @@ fn fallback_bilinear(
     }
 }
 
+/// Bilinear fallback for paths reached before `sanitize::record_pair` has run (`A-21`,
+/// `20-tequila @ 7d757965`): prefers the sanitized color copy (replacing isolated
+/// NaN/Inf texels from finite neighbors instead of turning them dark), while the
+/// fallback shader itself clamps non-finite taps bitwise when sanitization is off or skipped.
+fn fallback_bilinear_clean(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    color: *mut c_void,
+    render: [u32; 2],
+    out: *mut c_void,
+    upscale: [u32; 2],
+) -> bool {
+    if !crate::upscale_fallback::enabled() || render.contains(&0) || upscale.contains(&0) {
+        return false;
+    }
+    let color = sanitize::record(list, state, color, sanitize::Kind::Color, render, None).unwrap_or(color);
+    fallback_bilinear(list, color, render, out, upscale)
+}
+
 /// The perf-quality value for a render-to-output ratio. A size on the
 /// title's grid ([`GRID`]) lies a little to either side of its mode's
 /// ratio.
@@ -4006,7 +4025,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "DLSS: skipped cold SR creation during menu/loading; using bilinear fallback (dlss_cold_sr_menu_skips)"
                 );
             }
-            if fallback_bilinear(list, color, render, out, upscale) {
+            if fallback_bilinear_clean(list, state, color, render, out, upscale) {
                 state.after_foreign(list);
                 code = FFX_OK;
             }
@@ -4080,7 +4099,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             // Bilinear fallback (`darner`): keep the 3D scene moving instead of freezing
             // behind moving UI when NGX refuses a feature for the requested sizes.
-            if fallback_bilinear(list, color, render, out, upscale) {
+            if fallback_bilinear_clean(list, state, color, render, out, upscale) {
                 state.after_foreign(list);
                 code = FFX_OK;
             } else if made_here {

@@ -983,6 +983,8 @@ pub fn run(
     }
     // SAFETY: mapped retail image; no title thread runs yet; bytes verified inside `install`.
     unsafe { crate::rr_reflections::install(&hash, image.base(), image.info().size_of_image as usize, settings_hooked) };
+    // SAFETY: mapped retail image; no title thread runs yet; bytes verified inside `install`.
+    unsafe { crate::steady_reflections::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::hooks::ultra_reflection_ranges(&hash, image.base());
     crate::hooks::rt_clarity(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());

@@ -15,30 +15,46 @@ use windows::core::s;
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0), UAV(u0))"
 Texture2D<float4> source : register(t0);
 RWTexture2D<float4> output : register(u0);
-SamplerState smooth_ : register(s0);
 cbuffer Sizes : register(b0) {
     float2 scale;
     uint2 size;
     float2 low;
     float2 high;
 };
+float4 clean_tap(int2 p, int2 hi) {
+    int2 q = clamp(p, int2(0, 0), hi);
+    float4 c = source.Load(int3(q, 0));
+    // Bitwise IEEE-754 finite check (`A-21`, `20-tequila @ 7d757965`): zero NaN/Inf and
+    // non-positive RGB, and cap finite RGB at 65000.0 so +Inf never turns into bloom-washing
+    // light and never poisons neighboring bilinear taps into black holes.
+    uint4 bad = (asuint(c) & 0x7F800000u) == 0x7F800000u;
+    return float4(
+        (bad.x == 0u && c.x > 0.0) ? min(c.x, 65000.0) : 0.0,
+        (bad.y == 0u && c.y > 0.0) ? min(c.y, 65000.0) : 0.0,
+        (bad.z == 0u && c.z > 0.0) ? min(c.z, 65000.0) : 0.0,
+        (bad.w == 0u) ? saturate(c.w) : 0.0
+    );
+}
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void cs(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= size)) return;
+    uint src_w, src_h;
+    source.GetDimensions(src_w, src_h);
+    float2 dim = float2(src_w, src_h);
     float2 uv = clamp((float2(id.xy) + 0.5) / float2(size) * scale, low, high);
-    float4 c = source.SampleLevel(smooth_, uv, 0);
-    // Bitwise finite check (`A-21`): avoid `isfinite()` and zero any NaN/Inf lanes.
-    uint4 bad = (asuint(c) & 0x7F800000u) == 0x7F800000u;
-    output[id.xy] = float4(
-        bad.x ? 0.0 : c.x,
-        bad.y ? 0.0 : c.y,
-        bad.z ? 0.0 : c.z,
-        bad.w ? 0.0 : c.w
-    );
+    float2 texel = uv * dim - 0.5;
+    int2 p0 = (int2)floor(texel);
+    float2 f = texel - floor(texel);
+    int2 hi = clamp((int2)floor(high * dim), int2(0, 0), int2((int)src_w - 1, (int)src_h - 1));
+    float4 c00 = clean_tap(p0, hi);
+    float4 c10 = clean_tap(p0 + int2(1, 0), hi);
+    float4 c01 = clean_tap(p0 + int2(0, 1), hi);
+    float4 c11 = clean_tap(p0 + int2(1, 1), hi);
+    output[id.xy] = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
 }
 "#;
 
@@ -57,6 +73,11 @@ unsafe impl Send for Pass {}
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 static RAN: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the bilinear fallback pass is enabled (`LARP_UPSCALE_FALLBACK!=0`).
+pub(crate) fn enabled() -> bool {
+    std::env::var_os("LARP_UPSCALE_FALLBACK").is_none_or(|v| v != "0")
+}
+
 /// Records the bilinear fallback pass in place of a refused DLSS dispatch.
 pub(crate) fn instead_of_dlss(
     list: &ID3D12GraphicsCommandList,
@@ -65,10 +86,7 @@ pub(crate) fn instead_of_dlss(
     output: &ID3D12Resource,
     size: [u32; 2],
 ) -> bool {
-    if render.contains(&0)
-        || size.contains(&0)
-        || std::env::var_os("LARP_UPSCALE_FALLBACK").is_some_and(|v| v == "0")
-    {
+    if render.contains(&0) || size.contains(&0) || !enabled() {
         return false;
     }
     let Some(host) = crate::host::host() else { return false };
@@ -245,5 +263,23 @@ mod tests {
         assert_eq!(store_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), None);
         assert_eq!(read_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), Some(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
         assert_eq!(read_format(DXGI_FORMAT_B8G8R8A8_TYPELESS), Some(DXGI_FORMAT_B8G8R8A8_UNORM));
+    }
+
+    #[test]
+    fn shader_uses_bitwise_finite_check_and_per_tap_load() {
+        assert!(!SOURCE.contains("isfinite("));
+        assert!(!SOURCE.contains("isnan("));
+        assert!(!SOURCE.contains("isinf("));
+        assert!(!SOURCE.contains("SampleLevel("));
+        assert!(SOURCE.contains("0x7F800000u"));
+        assert!(SOURCE.contains("65000.0"));
+        assert!(SOURCE.contains("source.Load("));
+    }
+
+    #[test]
+    fn shader_compiles_cs_5_1() {
+        let blob = compile().expect("upscale_fallback cs_5_1 must compile");
+        // SAFETY: `D3DCompile` returned a live `ID3DBlob`.
+        assert!(unsafe { blob.GetBufferSize() } > 64);
     }
 }
