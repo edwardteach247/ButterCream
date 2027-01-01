@@ -36,17 +36,59 @@ fn main() {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .expect("CARGO_MANIFEST_DIR must be set by Cargo");
-    // V3-1.0.3: Track `.git/HEAD` + its resolved ref + `packed-refs` so `BC_BUILD_ID`
-    // in `stdout.log` never prints a stale commit SHA after new commits.
-    let git_dir = manifest_dir.join("..").join("..").join(".git");
-    let head_path = git_dir.join("HEAD");
-    if head_path.is_file() {
-        println!("cargo:rerun-if-changed={}", head_path.display());
-        if let Ok(head_text) = std::fs::read_to_string(&head_path) {
-            if let Some(ref_rel) = head_text.trim().strip_prefix("ref:") {
-                let ref_path = git_dir.join(ref_rel.trim());
-                if ref_path.is_file() {
-                    println!("cargo:rerun-if-changed={}", ref_path.display());
+    // V3-1.0.3 / BNT-216: Track git HEAD + its resolved ref + `packed-refs` in both
+    // standard repos (`.git/` directory) and linked git worktrees (`.git` file with
+    // `gitdir:` + `commondir`) so `BC_BUILD_ID` never stays stale after commits/rebases.
+    let repo_root = manifest_dir.join("..").join("..");
+    let dot_git = repo_root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        Some(dot_git)
+    } else if dot_git.is_file() {
+        std::fs::read_to_string(&dot_git)
+            .ok()
+            .and_then(|s| s.lines().next().map(str::to_owned))
+            .and_then(|line| line.trim().strip_prefix("gitdir:").map(|p| p.trim().to_owned()))
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let path = PathBuf::from(p);
+                if path.is_absolute() {
+                    path
+                } else {
+                    repo_root.join(path)
+                }
+            })
+    } else {
+        None
+    };
+    if let Some(git_dir) = git_dir {
+        let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(|p| {
+                let path = PathBuf::from(p);
+                if path.is_absolute() {
+                    path
+                } else {
+                    git_dir.join(path)
+                }
+            });
+        let head_path = git_dir.join("HEAD");
+        if head_path.is_file() {
+            println!("cargo:rerun-if-changed={}", head_path.display());
+            if let Ok(head_text) = std::fs::read_to_string(&head_path) {
+                if let Some(ref_rel) = head_text.trim().strip_prefix("ref:") {
+                    let ref_rel = ref_rel.trim();
+                    let ref_path = git_dir.join(ref_rel);
+                    if ref_path.is_file() {
+                        println!("cargo:rerun-if-changed={}", ref_path.display());
+                    }
+                    if let Some(ref cd) = common_dir {
+                        let common_ref = cd.join(ref_rel);
+                        if common_ref.is_file() && common_ref != ref_path {
+                            println!("cargo:rerun-if-changed={}", common_ref.display());
+                        }
+                    }
                 }
             }
         }
@@ -54,8 +96,15 @@ fn main() {
         if packed_refs.is_file() {
             println!("cargo:rerun-if-changed={}", packed_refs.display());
         }
+        if let Some(ref cd) = common_dir {
+            let common_packed = cd.join("packed-refs");
+            if common_packed.is_file() && common_packed != packed_refs {
+                println!("cargo:rerun-if-changed={}", common_packed.display());
+            }
+        }
     }
     let rev = Command::new("git")
+        .current_dir(&repo_root)
         .args(["rev-parse", "--short=8", "HEAD"])
         .output()
         .ok()
