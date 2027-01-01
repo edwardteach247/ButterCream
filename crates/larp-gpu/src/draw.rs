@@ -6131,6 +6131,133 @@ impl State {
         self.dirty = true;
     }
 
+    /// Clean-room `ID3D12GraphicsCommandList::ClearState(pPipelineState)` state reset:
+    /// clears bound pipeline, root signatures/arguments, descriptor heaps, IA/OM/RS
+    /// bindings, and shadow mirrors (binding `pipeline` if non-null) WITHOUT
+    /// releasing resources, dynamic descriptor slots, upload blocks, or caches
+    /// backing commands already recorded on the open command list.
+    pub(crate) fn clear_state(&mut self, pipeline: This) {
+        use crate::host::Reuse;
+        self.pipeline = pipeline as usize;
+        self.heaps = HeapPair([0; 2]);
+        self.graphics.reuse();
+        self.compute.reuse();
+        self.root_constants[0].clear();
+        self.root_constants[1].clear();
+        let mut vmask = self.vertex_mask;
+        while vmask != 0 {
+            let i = vmask.trailing_zeros() as usize;
+            self.vertex[i] = VertexView::default();
+            vmask &= vmask - 1;
+        }
+        self.vertex_mask = 0;
+        self.index = IndexView::default();
+        self.targets.reuse();
+        self.depth = 0;
+        self.targets_key = 0;
+        self.depth_state = 0;
+        self.targets_noted = None;
+        self.topology = 0;
+        self.topology_set = false;
+        self.host_topology = 0;
+        self.target_handles.reuse();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.target_views.reuse();
+        self.depth_view = None;
+        self.viewports.reuse();
+        self.scissors.reuse();
+        self.blend = None;
+        self.corona = crate::corona::Override::default();
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.shading_rate = None;
+        self.shading_rate_image = 0;
+        if let Some(res) = self.vrs_bound.take() {
+            // Keep previously bound VRS image alive until the recording finishes.
+            self.held.push(HeldResource(res));
+        }
+        self.ff_dirty = 0;
+        self.mdei_ff_deferred = 0;
+        self.ff_host_set = 0;
+        self.table_gen = [0; 2];
+        self.constants_gen = [0; 2];
+        self.view_gen = [0; 2];
+        self.mdei_table_dirty_mask = [0; 2];
+        self.last_indirect_sig = (0, 0, 0);
+        self.direct.forget();
+        self.stage_table_hits[0].invalidate_all();
+        self.stage_table_hits[1].invalidate_all();
+        self.quad_mask = None;
+        self.quad_classed = None;
+        self.quad_bits = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.quad_unused = false;
+        }
+        self.raw_binding = None;
+        self.host_pipeline = 0;
+        self.resolved_pipeline = (0, None);
+        self.pipeline_mru = [(0, None); 4];
+        self.pipeline_epoch = 0;
+        self.pipeline_traces = (0, false);
+        self.host_depth_bias = None;
+        self.host_roots = [0; 2];
+        self.host_heaps = HeapPair([0; 2]);
+        self.host_heaps_staged = false;
+        self.heap_tables = Default::default();
+        self.input_vertex = None;
+        self.input_index = None;
+        if let Some(m) = self.ia_mirror.as_deref_mut() {
+            m.forget();
+        }
+        self.input_copies.reuse();
+        if self.has_rect_indirect_cache {
+            for slot in self.rect_indirect_cache.iter_mut() {
+                *slot = None;
+            }
+            self.has_rect_indirect_cache = false;
+        }
+        if self.has_corner_indirect_cache {
+            if let Some(cache) = self.corner_indirect_cache.as_deref_mut() {
+                for slot in cache.iter_mut() {
+                    *slot = None;
+                }
+            }
+            self.has_corner_indirect_cache = false;
+        }
+        if let Some(tr) = self.table_reuse.as_deref_mut() {
+            tr.clear();
+        }
+        self.v2_bind.clear();
+        self.slot_table_gen = self.slot_table_gen.wrapping_add(1);
+        if self.slot_table_gen == 0 {
+            self.slot_table_gen = 1;
+            for slots in self.table_slots.iter_mut() {
+                for st in slots.iter_mut() {
+                    st.forget();
+                    st.state_gen = 0;
+                }
+            }
+            self.table_slots_dirty = [0; 2];
+            self.table_slots_dirty_hi = false;
+            self.slot_table_sweep = 0;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            self.root_srv_cache_mask = [0; 2];
+            self.indirect_args_cache.list_id = 0;
+            self.indirect_count_cache.list_id = 0;
+            self.draw_state_gen = 0;
+            self.last_draw.valid = false;
+            self.last_draw_prev = (0, 0, 0, 0);
+        }
+        self.bump_draw_state();
+        // Stay dirty so subsequent Reset/submit still drains preserved `held`,
+        // `dynamic`, `upload_blocks`, and `memo`.
+        self.dirty = true;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -23710,5 +23837,75 @@ mod w83_bind_cpu_tests {
         assert!(msg.contains("bind_memory=2"), "{msg}");
         assert!(msg.contains("ib_missing=1"), "{msg}");
         assert_eq!(format_silent_drops(&take_silent_drops()), None);
+    }
+
+    #[test]
+    fn clear_state_resets_bindings_and_preserves_recorded_lifetimes() {
+        let mut s = State::default();
+        s.pipeline = 0x1111;
+        s.heaps = HeapPair([0x2222, 0x3333]);
+        s.graphics.push(Root::Table(0x4444));
+        s.compute.push(Root::Table(0x5555));
+        s.vertex[0] = VertexView { address: 0x6000, size: 64, stride: 16 };
+        s.vertex_mask = 1;
+        s.index = IndexView { address: 0x7000, size: 32, format: 57 };
+        s.targets.push(0x8000);
+        s.target_handles.push(0x8100);
+        s.depth = 0x8200;
+        s.depth_handle = 0x8300;
+        s.targets_set = true;
+        s.topology = 4;
+        s.topology_set = true;
+        s.host_topology = 4;
+        s.viewports.push(D3D12_VIEWPORT::default());
+        s.scissors.push(RECT::default());
+        s.blend = Some([1.0, 0.5, 0.25, 1.0]);
+        s.stencil = Some(7);
+        s.depth_bounds = Some([0.1, 0.9]);
+        s.shading_rate = Some((5, Some([1, 2])));
+        s.shading_rate_image = 0x9000;
+        s.host_pipeline = 0x9100;
+        s.host_roots = [0x9200, 0x9300];
+        s.host_heaps = HeapPair([0x9400, 0x9500]);
+        s.quad_mask = Some(0xFF);
+        s.quad_bits = 0xF;
+        // Recorded-work lifetimes that must survive ClearState.
+        s.dynamic.push((0xAAA, 1, 4));
+        s.upload_blocks.push(UploadBlock { start: 0xBBB, len: 64, copy: None });
+        s.discard_tainted_list = 42;
+        s.discard_tainted_epoch = 99;
+        s.pass_has_drawn = true;
+        let gen_before = s.slot_table_gen;
+
+        s.clear_state(0xDEAD as This);
+
+        assert_eq!(s.pipeline, 0xDEAD);
+        assert_eq!(s.heaps, HeapPair([0; 2]));
+        assert!(s.graphics.is_empty());
+        assert!(s.compute.is_empty());
+        assert_eq!(s.vertex_mask, 0);
+        assert_eq!(s.vertex[0].address, 0);
+        assert_eq!(s.index.address, 0);
+        assert!(s.targets.is_empty());
+        assert!(s.target_handles.is_empty());
+        assert_eq!((s.depth, s.depth_handle, s.targets_set), (0, 0, false));
+        assert_eq!((s.topology, s.topology_set, s.host_topology), (0, false, 0));
+        assert!(s.viewports.is_empty());
+        assert!(s.scissors.is_empty());
+        assert_eq!(s.blend, None);
+        assert_eq!(s.stencil, None);
+        assert_eq!(s.depth_bounds, None);
+        assert_eq!((s.shading_rate, s.shading_rate_image), (None, 0));
+        assert_eq!(s.host_pipeline, 0);
+        assert_eq!(s.host_roots, [0; 2]);
+        assert_eq!(s.host_heaps, HeapPair([0; 2]));
+        assert_eq!((s.quad_mask, s.quad_bits), (None, 0));
+        assert_ne!(s.slot_table_gen, gen_before);
+        // Preserved lifetimes & open-list recording state.
+        assert_eq!(s.dynamic, vec![(0xAAA, 1, 4)]);
+        assert_eq!(s.upload_blocks.len(), 1);
+        assert_eq!((s.discard_tainted_list, s.discard_tainted_epoch), (42, 99));
+        assert!(s.pass_has_drawn);
+        assert!(s.dirty);
     }
 }

@@ -743,7 +743,10 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
     let of = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
-    let integer_blend = (0..count).any(|i| integer_format(targets.RTFormats[i]) && of(i).BlendEnable.as_bool());
+    let integer_blend = (0..count).any(|i| {
+        integer_format(targets.RTFormats[i])
+            && (of(i).BlendEnable.as_bool() || (per_target && of(i).LogicOpEnable.as_bool()))
+    });
     let masked = intel
         && (0..count).any(|i| !integer_format(targets.RTFormats[i]) && of(i).RenderTargetWriteMask == 0);
     // WL-A11 (`61-aura d81dd77`, vodka PR #1043, GPL-3.0-or-later) extended by
@@ -759,11 +762,16 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     if !per_target {
         host.IndependentBlendEnable = true.into();
         host.RenderTarget = [blend.RenderTarget[0]; 8];
+        // D3D12 forbids LogicOpEnable when IndependentBlendEnable is TRUE.
+        for target in &mut host.RenderTarget {
+            target.LogicOpEnable = false.into();
+        }
     }
     if integer_blend {
         for i in 0..count {
             if integer_format(targets.RTFormats[i]) {
                 host.RenderTarget[i].BlendEnable = false.into();
+                host.RenderTarget[i].LogicOpEnable = false.into();
             }
         }
     }
@@ -9023,6 +9031,83 @@ mod graphics_state_tests {
         let mut expected_int = g.blend;
         expected_int.RenderTarget[0].BlendEnable = false.into();
         assert_eq!(host_blend_for(&g.blend, &g.targets, false), expected_int);
+    }
+
+    #[test]
+    fn integer_rt_forces_blend_and_invalid_logic_op_off_for_all_dxgi_integer_formats() {
+        let all_int_formats = [
+            DXGI_FORMAT_R32G32B32A32_UINT,
+            DXGI_FORMAT_R32G32B32A32_SINT,
+            DXGI_FORMAT_R32G32B32_UINT,
+            DXGI_FORMAT_R32G32B32_SINT,
+            DXGI_FORMAT_R16G16B16A16_UINT,
+            DXGI_FORMAT_R16G16B16A16_SINT,
+            DXGI_FORMAT_R32G32_UINT,
+            DXGI_FORMAT_R32G32_SINT,
+            DXGI_FORMAT_R10G10B10A2_UINT,
+            DXGI_FORMAT_R8G8B8A8_UINT,
+            DXGI_FORMAT_R8G8B8A8_SINT,
+            DXGI_FORMAT_R16G16_UINT,
+            DXGI_FORMAT_R16G16_SINT,
+            DXGI_FORMAT_R32_UINT,
+            DXGI_FORMAT_R32_SINT,
+            DXGI_FORMAT_R8G8_UINT,
+            DXGI_FORMAT_R8G8_SINT,
+            DXGI_FORMAT_R16_UINT,
+            DXGI_FORMAT_R16_SINT,
+            DXGI_FORMAT_R8_UINT,
+            DXGI_FORMAT_R8_SINT,
+        ];
+        for fmt in all_int_formats {
+            assert!(integer_format(fmt), "missing integer format {fmt:?}");
+            let mut targets = D3D12_RT_FORMAT_ARRAY {
+                NumRenderTargets: 1,
+                ..Default::default()
+            };
+            targets.RTFormats[0] = fmt;
+
+            // BlendEnable + LogicOpEnable both TRUE -> both forced FALSE.
+            let mut blend = D3D12_BLEND_DESC::default();
+            blend.RenderTarget[0].BlendEnable = true.into();
+            blend.RenderTarget[0].LogicOpEnable = true.into();
+            let out = host_blend_for(&blend, &targets, false);
+            assert!(!out.RenderTarget[0].BlendEnable.as_bool(), "{fmt:?}");
+            assert!(!out.RenderTarget[0].LogicOpEnable.as_bool(), "{fmt:?}");
+
+            // IndependentBlendEnable + LogicOpEnable -> invalid in D3D12, forced FALSE.
+            let mut ind_logic = D3D12_BLEND_DESC {
+                IndependentBlendEnable: true.into(),
+                ..Default::default()
+            };
+            ind_logic.RenderTarget[0].LogicOpEnable = true.into();
+            let out = host_blend_for(&ind_logic, &targets, false);
+            assert!(!out.RenderTarget[0].BlendEnable.as_bool(), "{fmt:?}");
+            assert!(!out.RenderTarget[0].LogicOpEnable.as_bool(), "{fmt:?}");
+
+            // Valid non-independent LogicOp with BlendEnable=FALSE stays intact.
+            let mut valid_logic = D3D12_BLEND_DESC::default();
+            valid_logic.RenderTarget[0].LogicOpEnable = true.into();
+            let out = host_blend_for(&valid_logic, &targets, false);
+            assert!(!out.RenderTarget[0].BlendEnable.as_bool(), "{fmt:?}");
+            assert!(out.RenderTarget[0].LogicOpEnable.as_bool(), "{fmt:?}");
+        }
+
+        // Mixed MRT promotion (!per_target -> IndependentBlendEnable=true) clears LogicOpEnable.
+        let mut targets = D3D12_RT_FORMAT_ARRAY {
+            NumRenderTargets: 2,
+            ..Default::default()
+        };
+        targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        targets.RTFormats[1] = DXGI_FORMAT_R8_UINT;
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].BlendEnable = true.into();
+        blend.RenderTarget[0].LogicOpEnable = true.into();
+        let out = host_blend_for(&blend, &targets, false);
+        assert!(out.IndependentBlendEnable.as_bool());
+        assert!(out.RenderTarget[0].BlendEnable.as_bool());
+        assert!(!out.RenderTarget[0].LogicOpEnable.as_bool());
+        assert!(!out.RenderTarget[1].BlendEnable.as_bool());
+        assert!(!out.RenderTarget[1].LogicOpEnable.as_bool());
     }
 
     #[test]

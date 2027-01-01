@@ -4446,6 +4446,38 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
+/// Clean-room `ID3D12GraphicsCommandList::ClearState(pPipelineState)` (slot 11 / `0x58`):
+/// resets bound graphics/compute pipeline, root signatures/tables/constants/views,
+/// descriptor heaps, IA/OM/RS state (and binds `pipeline` if non-null) while
+/// preserving all already-recorded commands, earlier split chunks, deferred
+/// barriers/writes, upload blocks, and held resource references.
+extern "system" fn clear_state(this: This, pipeline: This) {
+    let _zone = larp_tracy::zone_fine!("list: clear state");
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists, recorded by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !list.state.is_sane() {
+        warn_insane_state(this);
+        return;
+    }
+    exit_split_mode_this(this);
+    flush_pending_mdei(list);
+    list.state.borrow_mut().clear_state(pipeline);
+    list.needs_replay = false;
+    if let Some(host) = list.host.as_deref() {
+        host.mark_heaps_and_compute_lost();
+        host.leave_mesh_pipeline();
+        // SAFETY: open host command list; `ClearState(None)` resets only bound
+        // pipeline/RS/IA/OM/root/heap state and preserves recorded commands.
+        unsafe {
+            host.list
+                .ClearState(None::<&windows::Win32::Graphics::Direct3D12::ID3D12PipelineState>);
+        }
+    }
+}
+
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
@@ -6797,6 +6829,26 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+/// Validates `(count, rects)` for `ClearRenderTargetView`/`ClearDepthStencilView`:
+/// returns `None` if `count > 0 && rects.is_null()` (D3D12-invalid; must not
+/// silently fall back to a full-surface clear + discard).
+#[inline]
+fn clear_rects_arg<'a>(
+    count: u32,
+    rects: *const Rect,
+) -> Option<Option<&'a [windows::Win32::Foundation::RECT]>> {
+    if count == 0 {
+        return Some(None);
+    }
+    if rects.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes `count` rectangles, laid out as the host's.
+    Some(Some(unsafe {
+        std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize)
+    }))
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -6812,10 +6864,9 @@ extern "system" fn clear_rtv(
     let Some(&color) = (unsafe { color.as_ref() }) else {
         return;
     };
-    let rects = (count > 0 && !rects.is_null()).then(|| {
-        // SAFETY: the title passes `count` rectangles, laid out as the host's.
-        unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
-    });
+    let Some(rects) = clear_rects_arg(count, rects) else {
+        return;
+    };
     if try_split_state_boundary(this, |enc| enc.push_clear_rtv(record, color, rects)) {
         return;
     }
@@ -7010,10 +7061,9 @@ extern "system" fn clear_dsv(
     let Some(record) = crate::descriptor::dsv_record(handle) else {
         return;
     };
-    let rects = (count > 0 && !rects.is_null()).then(|| {
-        // SAFETY: the title passes `count` rectangles, laid out as the host's.
-        unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
-    });
+    let Some(rects) = clear_rects_arg(count, rects) else {
+        return;
+    };
     if try_split_state_boundary(this, |enc| enc.push_clear_dsv(record, flags, depth, stencil, rects)) {
         return;
     }
@@ -8628,13 +8678,14 @@ pub(crate) fn defer_write_on(list: &crate::host::HostList, address: u64, what: W
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 54] = [
+const METHODS: [(usize, *const ()); 55] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
     (8, list_type as *const ()),                  // 0x40
     (9, close as *const ()),                      // 0x48
     (10, reset as *const ()),                     // 0x50
+    (11, clear_state as *const ()),               // 0x58
     (12, state::draw as *const ()),               // 0x60 instanced
     (13, state::draw_indexed as *const ()),       // 0x68 indexed
     (14, state::dispatch as *const ()),           // 0x70
@@ -9949,5 +10000,28 @@ mod spec_guard_tests {
         // Pending SRV sizes remain intact for the actual SRV binds.
         assert_eq!(crate::rootsize::bound(false, false, 0, addr), Some(0x800));
         assert_eq!(crate::rootsize::bound(true, false, 0, addr), Some(0x900));
+    }
+
+    #[test]
+    fn clear_state_slot_is_wired_in_both_tables() {
+        assert_eq!(LIST_FUNCTIONS.0[11], clear_state as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[11], clear_state as *const ());
+    }
+
+    #[test]
+    fn clear_rects_arg_rejects_null_ptr_with_nonzero_count_and_preserves_all_rects() {
+        assert!(matches!(clear_rects_arg(0, std::ptr::null()), Some(None)));
+        assert!(clear_rects_arg(1, std::ptr::null()).is_none());
+        assert!(clear_rects_arg(4, std::ptr::null()).is_none());
+        let sample = [
+            Rect { left: 0, top: 0, right: 10, bottom: 20 },
+            Rect { left: 5, top: 6, right: 30, bottom: 40 },
+            Rect { left: 10, top: 12, right: 50, bottom: 60 },
+        ];
+        let got = clear_rects_arg(sample.len() as u32, sample.as_ptr())
+            .expect("valid rects")
+            .expect("non-empty slice");
+        assert_eq!(got.len(), 3);
+        assert_eq!((got[0].left, got[0].right, got[2].top, got[2].bottom), (0, 10, 12, 60));
     }
 }

@@ -1214,8 +1214,12 @@ pub(crate) fn null_view_shape(this: This) -> Option<(u32, u32, u16, u32)> {
 /// typeless depth resources.
 pub(crate) const DEPTH_FORMATS: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44), (55, 53)];
 
-/// Mip levels, the full chain for 0.
+/// Mip levels, the full chain for 0. Multisampled textures may only have 1 mip
+/// level per D3D12 spec.
 fn mip_count(desc: &ResourceDesc) -> u32 {
+    if desc.dimension != BUFFER && desc.sample_count > 1 {
+        return 1;
+    }
     let depth = if desc.dimension == TEXTURE_3D {
         u64::from(desc.depth_or_array_size)
     } else {
@@ -3969,6 +3973,10 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d.layout = 0;
     d.alignment = 0;
     d.flags &= PC_FLAGS;
+    // D3D12 forbids mip chains on multisampled textures (`SampleDesc.Count > 1`).
+    if d.dimension != BUFFER && d.sample_count > 1 {
+        d.mip_levels = 1;
+    }
     // PC refuses depth targets that are also unordered-access (the console
     // allows both; the title's shadow maps ask for it).
     // The host copy loses the unordered access: shaders write a colour
@@ -6991,6 +6999,27 @@ mod layout_cache_tests {
             assert!(layout_key(&bad).is_none());
             assert!(texture_layout(&bad).is_none());
         }
+    }
+
+    #[test]
+    fn msaa_textures_clamp_mip_levels_to_one() {
+        let base = rgba();
+        let msaa_zero = ResourceDesc { sample_count: 4, mip_levels: 0, ..base };
+        let msaa_multi = ResourceDesc { sample_count: 4, mip_levels: 5, ..base };
+        assert_eq!(mip_count(&msaa_zero), 1);
+        assert_eq!(mip_count(&msaa_multi), 1);
+        assert_eq!(host_desc(&msaa_zero).mip_levels, 1);
+        assert_eq!(host_desc(&msaa_multi).mip_levels, 1);
+
+        let mut raw = [0u32; 14];
+        // SAFETY: `ResourceDesc` matches `[u32; 14]` (56 bytes).
+        unsafe { raw.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(msaa_multi) };
+        assert_eq!(placed_host_desc(&raw).expect("texture desc").MipLevels, 1);
+
+        // Non-MSAA texture keeps its requested mip chain.
+        let single = ResourceDesc { sample_count: 1, mip_levels: 5, ..base };
+        assert_eq!(mip_count(&single), 5);
+        assert_eq!(host_desc(&single).mip_levels, 5);
     }
 
     #[test]
