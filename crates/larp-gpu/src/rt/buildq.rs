@@ -699,15 +699,67 @@ pub(super) fn movable(jobs: &[super::Job]) -> bool {
 static PENDING_UNLAUNCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
-pub(crate) fn has_any_work() -> bool {
+fn should_cut_for_work(
+    pending_unlaunched: usize,
+    sig: u64,
+    waited_gfx: u64,
+    waited_cmp: u64,
+    shared_host_compute: bool,
+    is_compute_list: bool,
+) -> bool {
+    if pending_unlaunched > 0 {
+        return true;
+    }
+    if sig == 0 {
+        return false;
+    }
+    if is_compute_list {
+        // When `buildq` shares `Host.queues[COMPUTE]`, execution is FIFO and
+        // `wait_queue` / `boundary` elide waits on `COMPUTE`, so `sig > waited[1]`
+        // does not require cutting a compute list.
+        !shared_host_compute && sig > waited_cmp
+    } else {
+        // `GRAPHICS` lists execute on queue 0 (`GRAPHICS`) and only ever wait
+        // on `waited[0]` (`async_slices` and `route_submission_to_compute` both
+        // require `is_compute_list()`); ignore `waited[1]`.
+        sig > waited_gfx
+    }
+}
+
+static TRC_BY_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRC_BY_WAITED0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRC_BY_WAITED1: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn trc_why_counts() -> (u64, u64, u64) {
+    (
+        TRC_BY_PENDING.load(Ordering::Relaxed),
+        TRC_BY_WAITED0.load(Ordering::Relaxed),
+        TRC_BY_WAITED1.load(Ordering::Relaxed),
+    )
+}
+
+#[inline]
+pub(crate) fn has_any_work_for(is_compute_list: bool) -> bool {
     if PENDING_UNLAUNCHED.load(Ordering::Acquire) > 0 {
+        if super::p78_prof_enabled() {
+            TRC_BY_PENDING.fetch_add(1, Ordering::Relaxed);
+        }
         return true;
     }
     QUEUE.get().and_then(|q| q.as_ref()).is_some_and(|q| {
         let sig = q.signaled.load(Ordering::Acquire);
-        sig > 0
-            && (sig > q.waited[0].load(Ordering::Acquire)
-                || (crate::queues::compute_queue() && sig > q.waited[1].load(Ordering::Acquire)))
+        let w0 = q.waited[0].load(Ordering::Acquire);
+        let w1 = q.waited[1].load(Ordering::Acquire);
+        let cut = should_cut_for_work(0, sig, w0, w1, q.shared_host_compute, is_compute_list);
+        if cut && super::p78_prof_enabled() {
+            if !is_compute_list {
+                TRC_BY_WAITED0.fetch_add(1, Ordering::Relaxed);
+            } else {
+                TRC_BY_WAITED1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        cut
     })
 }
 
@@ -751,7 +803,7 @@ pub(super) fn reader(list: usize) {
     if host.rt_waits_before() {
         return;
     }
-    if has_any_work() {
+    if has_any_work_for(host.is_compute_list()) {
         if !crate::list::rt_trace_cut(list as crate::object::This) {
             guard(TRACE_UNCUT);
         }
@@ -2682,5 +2734,37 @@ mod tests {
         assert!(!should_note_gfx_rt_write(true, false, true));
         assert!(!should_note_gfx_rt_write(false, true, true));
         assert!(!should_note_gfx_rt_write(false, false, false));
+    }
+
+    #[test]
+    fn should_cut_for_work_ignores_other_queue_waited_slot() {
+        // Any pending unlaunched BLAS forces a conservative cut across all modes.
+        for shared in [false, true] {
+            for is_cmp in [false, true] {
+                assert!(should_cut_for_work(1, 0, 0, 0, shared, is_cmp));
+                assert!(should_cut_for_work(1, 5, 5, 5, shared, is_cmp));
+                // Nothing signaled and nothing pending never cuts.
+                assert!(!should_cut_for_work(0, 0, 0, 0, shared, is_cmp));
+            }
+        }
+
+        // GRAPHICS lists only check `waited_gfx` (slot 0), never `waited_cmp` (slot 1).
+        for shared in [false, true] {
+            assert!(!should_cut_for_work(0, 10, 10, 0, shared, false));
+            assert!(!should_cut_for_work(0, 10, 12, 5, shared, false));
+            assert!(should_cut_for_work(0, 10, 9, 10, shared, false));
+            assert!(should_cut_for_work(0, 10, 9, 15, shared, false));
+        }
+
+        // COMPUTE lists with `shared_host_compute == true` run FIFO on Host.queues[COMPUTE].
+        assert!(!should_cut_for_work(0, 10, 0, 0, true, true));
+        assert!(!should_cut_for_work(0, 10, 10, 0, true, true));
+        assert!(!should_cut_for_work(0, 10, 0, 10, true, true));
+
+        // COMPUTE lists with dedicated build queue (`!shared_host_compute`) only check `waited_cmp`.
+        assert!(!should_cut_for_work(0, 10, 0, 10, false, true));
+        assert!(!should_cut_for_work(0, 10, 5, 12, false, true));
+        assert!(should_cut_for_work(0, 10, 10, 9, false, true));
+        assert!(should_cut_for_work(0, 10, 15, 9, false, true));
     }
 }

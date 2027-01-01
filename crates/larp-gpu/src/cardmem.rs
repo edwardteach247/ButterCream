@@ -662,12 +662,14 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a safety margin
-    /// (at least [`MARGIN_LEAST`]). 8–12 GB-class GPUs (`6..13 GiB` DXGI budget)
+    /// (at least [`MARGIN_LEAST`]). 6–12 GB-class GPUs (`4..13 GiB` DXGI budget)
     /// reserve a 10% margin instead of 1/16 so kept-mip eviction and idle
     /// sparse-tile unmapping engage before physical VRAM reaches the WDDM
-    /// paging cliff (~90–94%+ alongside desktop/DWM overhead).
+    /// paging cliff (~90–94%+ alongside desktop/DWM overhead). A 6 GB card
+    /// reports ~5.0–5.2 GiB DXGI budget, so `< 6 GiB` previously fell through
+    /// to the `1/16` branch (`BNT-194`).
     pub(crate) fn target(&self) -> u64 {
-        let margin = if self.budget >= (6 << 30) && self.budget < HIGH_VRAM_FROM {
+        let margin = if self.budget >= (4 << 30) && self.budget < HIGH_VRAM_FROM {
             self.budget / 10
         } else {
             self.budget / 16
@@ -4109,6 +4111,8 @@ mod tests {
 
     #[test]
     fn mid_vram_target_reserves_ten_percent_headroom() {
+        let f6 = Figures { budget: 5_186u64 << 20, system: 5_186u64 << 20, used: 0 };
+        assert_eq!(f6.target(), f6.budget - f6.budget / 10);
         let f12 = Figures { budget: 10_380u64 << 20, system: 10_380u64 << 20, used: 0 };
         assert_eq!(f12.target(), f12.budget - f12.budget / 10);
         let f16 = Figures { budget: 14_800u64 << 20, system: 14_800u64 << 20, used: 0 };

@@ -656,7 +656,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
         && !list.rt_waits_before()
         && guard.traces_structures()
     {
-        if crate::rt::buildq::has_any_work() {
+        if crate::rt::buildq::has_any_work_for(list.is_compute_list()) {
             drop(guard);
             if !rt_trace_cut(this) {
                 crate::rt::buildq::guard(crate::rt::buildq::TRACE_UNCUT);
