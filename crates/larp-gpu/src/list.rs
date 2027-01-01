@@ -474,9 +474,33 @@ const fn can_open_compute_with(
         && barriers_compute_safe
 }
 
+/// Parses `LARP_DEFER_COMPUTE` (default OFF while RenderGraph async window
+/// routing remains `async_windows=0.0`; `1`/`on`/`true`/`yes` re-enables
+/// speculative `kind == 0` `DIRECT -> TYPE_COMPUTE` promotion for `NS3-3.2`).
+#[inline]
+fn parse_deferred_compute_switch(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Speculative `kind == 0` `DIRECT -> TYPE_COMPUTE` promotion (`BNT-039` / `NS3-3.2`).
+/// Default **OFF** (`LARP_DEFER_COMPUTE=1` opts in): on 8 GB Blackwell (`pc-5060ti`
+/// & `Laptop-5060`), leaving this ON while `async_windows=0.0` triggers 154k–206k
+/// `breaks[nd]`, 2.7×–3.2× `planner_closes`, 7.6×–8.9× `desc_rebinds`, +28%
+/// DisplayLatency, and -13..-22% Gameplay FPS for zero routed async work.
+/// Explicit title `kind == 2` compute lists and `rt/buildq` keep the hardware
+/// `COMPUTE` queue (`queues::compute_queue()`) untouched.
 #[inline]
 fn deferred_compute_allowed() -> bool {
-    crate::queues::compute_queue() && crate::barriers::graph::rg_async_overlap_on()
+    static OPT_IN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let opt_in = *OPT_IN.get_or_init(|| {
+        let on = parse_deferred_compute_switch(std::env::var("LARP_DEFER_COMPUTE").ok().as_deref());
+        tracing::info!(
+            on,
+            "command list: speculative kind==0 DIRECT->COMPUTE promotion (LARP_DEFER_COMPUTE, NS3-3.2)"
+        );
+        on
+    });
+    opt_in && crate::queues::compute_queue() && crate::barriers::graph::rg_async_overlap_on()
 }
 
 #[inline]
@@ -9819,7 +9843,18 @@ mod spec_guard_tests {
 
     #[test]
     fn deferred_compute_open_is_strictly_per_recording_and_fail_closed() {
-        use super::{Barrier, can_continue_compute_legacy_barriers, can_open_compute_with};
+        use super::{
+            Barrier, can_continue_compute_legacy_barriers, can_open_compute_with,
+            parse_deferred_compute_switch,
+        };
+        // Default OFF while RenderGraph async_windows=0.0 (`NS3-3.2` W53).
+        assert!(!parse_deferred_compute_switch(None));
+        assert!(!parse_deferred_compute_switch(Some("")));
+        assert!(!parse_deferred_compute_switch(Some("0")));
+        assert!(parse_deferred_compute_switch(Some("1")));
+        assert!(parse_deferred_compute_switch(Some("on")));
+        assert!(parse_deferred_compute_switch(Some("true")));
+        assert!(parse_deferred_compute_switch(Some("yes")));
         // Eligible pure-compute first dispatch on `kind == 0`.
         assert!(can_open_compute_with(0, true, true, false, false, true, false, 0, true));
         // Any disqualifier forces DIRECT cleanly (zero slot blacklist).
