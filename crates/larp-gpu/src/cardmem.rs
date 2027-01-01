@@ -2163,6 +2163,7 @@ fn finish_look_refresh(refresh: LookRefresh) {
                 let _ = crate::drivercache::physical_pressure_rose();
             }
             if s.under_pressure() {
+                let _ = crate::texheap::maybe_recover_evicted_vram();
                 let excess = f.used.saturating_sub(f.target()).max(if s.spill_pressure() { 64 << 20 } else { 0 });
                 if excess > 0 {
                     crate::texheap::request_trim(excess);
@@ -2763,6 +2764,54 @@ fn trim_spill_caches_with(mip_level: crate::commit_pressure::CommitPressure) {
     crate::heaps::trim_idle(crate::host::now_ms());
     let _ = crate::heaps::trim_empty_over_budget();
     let _ = crate::heaps::trim_empty_critical_pc();
+    crate::ownedslab::sweep();
+}
+
+/// Pure gate for proactive VRAM trimming before an upscaler mode change grows
+/// render-target dimensions (`BNT-226`). Fires when `new_scale > prev_scale` on
+/// `<10 GiB` dedicated GPUs or whenever local usage is already `>= 70%` of budget.
+#[inline]
+fn should_trim_for_upscaler_resize(
+    prev_scale: f32,
+    new_scale: f32,
+    dedicated: u64,
+    used: u64,
+    budget: u64,
+) -> bool {
+    const LOW_VRAM_BYTES: u64 = 10 << 30;
+    if !prev_scale.is_finite() || !new_scale.is_finite() || new_scale <= prev_scale + 1e-3 {
+        return false;
+    }
+    (dedicated > 0 && dedicated < LOW_VRAM_BYTES)
+        || (budget > 0 && used.saturating_mul(100) >= budget.saturating_mul(70))
+}
+
+/// Proactively frees reclaimable caches and idle heaps on `dlss::resetting()`
+/// before the title reallocates larger render targets (prevents 8 GB WDDM VRAM
+/// overflow + 15x eviction thrash when switching `upscaler_mode` to `native` /
+/// `ultra quality`; `BNT-226`). Non-blocking `try` paths only (safe outside `MIPS`).
+pub(crate) fn trim_for_upscaler_resize(prev_scale: f32, new_scale: f32) {
+    let dedicated = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+    let fig = figures();
+    let (used, budget) = fig.map_or((0, 0), |f| (f.used, f.budget));
+    if !should_trim_for_upscaler_resize(prev_scale, new_scale, dedicated, used, budget) {
+        return;
+    }
+    tracing::info!(
+        prev_scale,
+        new_scale,
+        used_mb = used >> 20,
+        budget_mb = budget >> 20,
+        dedicated_mb = dedicated >> 20,
+        "card memory: proactive VRAM trim before upscaler render-scale increase (BNT-226)"
+    );
+    crate::texheap::request_trim(crate::texheap::block_size().max(64 << 20));
+    crate::texheap::trim_empty_for_commit_pressure();
+    let _ = crate::rt::trim_pools_try();
+    crate::mips::trim_kept_try(crate::commit_pressure::CommitPressure::Tight);
+    crate::mips::trim_if_needed();
+    crate::heaps::trim_idle(crate::host::now_ms());
+    let _ = crate::heaps::trim_empty_over_budget();
     crate::ownedslab::sweep();
 }
 
@@ -4108,7 +4157,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use super::{
         Figures, NO_FIGURES, ROOM_UNIT, budget_triggers_low_vram, budget_triggers_share,
-        placeable_cap, publish_room, read_room,
+        placeable_cap, publish_room, read_room, should_trim_for_upscaler_resize,
     };
 
     #[test]
@@ -5494,5 +5543,21 @@ mod tests {
         note_allocation_refused();
         assert_eq!(adaptive_spill_margin(), Falls::MOST);
         assert!(FALLS_RESET_DUE.swap(false, Relaxed));
+    }
+
+    #[test]
+    fn bnt226_should_trim_for_upscaler_resize_gates_upscale_and_pressure() {
+        const GIB: u64 = 1 << 30;
+        // Downscale or equal scale never triggers proactive resize trim.
+        assert!(!should_trim_for_upscaler_resize(1.0, 0.667, 8 * GIB, 7 * GIB, 7 * GIB));
+        assert!(!should_trim_for_upscaler_resize(0.667, 0.667, 8 * GIB, 7 * GIB, 7 * GIB));
+        // NaN inputs fail closed.
+        assert!(!should_trim_for_upscaler_resize(f32::NAN, 1.0, 8 * GIB, 7 * GIB, 7 * GIB));
+        // Upscale on <10 GiB VRAM GPU triggers even below 70% budget.
+        assert!(should_trim_for_upscaler_resize(0.667, 1.0, 8 * GIB, 3 * GIB, 7 * GIB));
+        // Upscale on >=10 GiB VRAM GPU skips when comfortably below 70% budget,
+        // and triggers once >=70% of budget is used.
+        assert!(!should_trim_for_upscaler_resize(0.5, 1.0, 12 * GIB, 6 * GIB, 11 * GIB));
+        assert!(should_trim_for_upscaler_resize(0.5, 1.0, 12 * GIB, 8 * GIB, 11 * GIB));
     }
 }

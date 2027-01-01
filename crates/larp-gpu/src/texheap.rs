@@ -2155,7 +2155,7 @@ pub(crate) fn take_eviction_recovery_pending() -> bool {
 ///   reclaimable spare exists above protected floors.
 ///
 /// Never blocks the render thread and never calls PDH on the render thread.
-fn maybe_recover_evicted_vram() -> bool {
+pub(crate) fn maybe_recover_evicted_vram() -> bool {
     if !crate::cardmem::take_eviction_recovery_due() {
         return false;
     }

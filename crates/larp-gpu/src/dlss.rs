@@ -742,11 +742,17 @@ pub fn resetting() {
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
+        let new_scale = f32::from_bits(asked as u32);
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
-            scale = f32::from_bits(asked as u32),
+            scale = new_scale,
             "upscaler: the settings' choice taken at the title's frame reset"
         );
+        if was != NOT_TAKEN {
+            let prev_scale = if upscaler_of(was) == OWN { 1.0 } else { f32::from_bits(was as u32) };
+            let eff_new_scale = if upscaler_of(asked) == OWN { 1.0 } else { new_scale };
+            crate::cardmem::trim_for_upscaler_resize(prev_scale, eff_new_scale);
+        }
     }
 }
 
