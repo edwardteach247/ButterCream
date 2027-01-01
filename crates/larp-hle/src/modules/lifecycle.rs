@@ -150,6 +150,37 @@ const TITLE_PROC: PCWSTR = w!("larp.wndproc");
 const SIZE_MOVE_TIMER_ID: usize = 0x0850;
 const SIZE_MOVE_HEARTBEAT_MS: u32 = 1_000;
 const WM_POPUPSYSTEMMENU: u32 = 0x0313;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const PBT_POWERSETTINGCHANGE: usize = 0x8013;
+const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
+const POWER_NOTIFY_PROP: PCWSTR = w!("larp.powernotify");
+
+#[repr(C)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+// `GUID_CONSOLE_DISPLAY_STATE` = `{6fe69556-704a-47a0-8f24-c28d936fda47}` (`W37-C03`).
+const GUID_CONSOLE_DISPLAY_STATE: Guid = Guid {
+    data1: 0x6fe6_9556,
+    data2: 0x704a,
+    data3: 0x47a0,
+    data4: [0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47],
+};
+
+#[repr(C)]
+struct PowerBroadcastSetting {
+    power_setting: Guid,
+    data_length: u32,
+    data: [u8; 1],
+}
+
+fn guid_eq(a: &Guid, b: &Guid) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
 
 static WATCHDOG_HEARTBEAT_FN: AtomicUsize = AtomicUsize::new(0);
 /// Nesting depth of active modal move/size or menu loops (`B-09`).
@@ -581,6 +612,25 @@ fn hook(hwnd: HWND) {
         } else {
             wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
             wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+            let power_handle = {
+                use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+                let user32 = GetModuleHandleW(w!("user32.dll"));
+                let func = if !user32.is_null() {
+                    GetProcAddress(user32, c"RegisterPowerSettingNotification".as_ptr().cast())
+                } else {
+                    None
+                };
+                if let Some(f) = func {
+                    let reg: extern "system" fn(HWND, *const Guid, u32) -> *mut c_void =
+                        std::mem::transmute(f);
+                    reg(hwnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE)
+                } else {
+                    std::ptr::null_mut()
+                }
+            };
+            if !power_handle.is_null() {
+                wm::SetPropW(hwnd, POWER_NOTIFY_PROP, power_handle);
+            }
             let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
             tracing::debug!(
                 brush = format_args!("{brush:#x}"),
@@ -676,6 +726,18 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
+    // Pause Streamline DLSS-G when Windows powers down the display (`W37-C03`).
+    if message == WM_POWERBROADCAST && wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
+        // SAFETY: `PBT_POWERSETTINGCHANGE` passes a valid `POWERBROADCAST_SETTING*` in `lparam`.
+        let setting = unsafe { &*(lparam as *const PowerBroadcastSetting) };
+        if guid_eq(&setting.power_setting, &GUID_CONSOLE_DISPLAY_STATE)
+            && setting.data_length >= 4
+        {
+            // SAFETY: `data_length >= 4` guarantees a full `u32` payload at `setting.data`.
+            let state = unsafe { (setting.data.as_ptr() as *const u32).read_unaligned() };
+            larp_gpu::slfg::set_display_sleep(state == 0);
+        }
+    }
     if larp_gpu::reflex::handle_window_message(message) {
         return 0;
     }
@@ -714,6 +776,18 @@ extern "system" fn window_proc(
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             wm::KillTimer(hwnd, SIZE_MOVE_TIMER_ID);
+            let power_handle = wm::RemovePropW(hwnd, POWER_NOTIFY_PROP);
+            if !power_handle.is_null() {
+                use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+                let user32 = GetModuleHandleW(w!("user32.dll"));
+                if !user32.is_null()
+                    && let Some(f) =
+                        GetProcAddress(user32, c"UnregisterPowerSettingNotification".as_ptr().cast())
+                {
+                    let unreg: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(f);
+                    let _ = unreg(power_handle);
+                }
+            }
             larp_gpu::window_destroyed(hwnd);
             larp_gpu::forget_title_window(hwnd);
             wm::RemovePropW(hwnd, TITLE_PROC);

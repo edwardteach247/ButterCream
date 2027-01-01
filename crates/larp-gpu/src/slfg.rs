@@ -1958,7 +1958,8 @@ pub(crate) fn before_present(
     let Some(functions) = FUNCTIONS.get() else { return };
     PRESENTS.fetch_add(1, Relaxed);
     let requested = if crate::dlssfg::dlss_chosen() { crate::dlssfg::asked_count() } else { 0 };
-    let front = requested == 0 || !focus_gate_enabled() || process_has_foreground();
+    let display_asleep = DISPLAY_ASLEEP.load(Acquire);
+    let front = requested == 0 || (!display_asleep && (!focus_gate_enabled() || process_has_foreground()));
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(State::default);
     let was_held = state.focus.held;
@@ -2373,6 +2374,20 @@ static LAST_REFUSAL_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::Atom
 /// Last Streamline DLSS-G feature-support refusal code (`0` = none/OK).
 pub(crate) fn last_refusal() -> i32 {
     LAST_REFUSAL_CODE.load(Relaxed)
+}
+
+static DISPLAY_ASLEEP: AtomicBool = AtomicBool::new(false);
+
+/// Updates console display power state (`GUID_CONSOLE_DISPLAY_STATE`, `W37-C03`)
+/// so Streamline DLSS-G pauses cleanly while the monitor is off or sleeping.
+pub fn set_display_sleep(asleep: bool) {
+    let was = DISPLAY_ASLEEP.swap(asleep, AcqRel);
+    if was != asleep {
+        tracing::info!(
+            asleep,
+            "Streamline: console display power state changed; pausing/resuming DLSS-G"
+        );
+    }
 }
 
 /// Frame generation is on through Streamline, the game window lacks focus,

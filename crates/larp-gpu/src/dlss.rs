@@ -3646,6 +3646,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
+    // Avoid recording NGX dispatches onto a removed/hung D3D12 device (`A-10`, matches `fsr.rs`).
+    if crate::ffx::device_removed() {
+        SKIPPED.fetch_add(1, Relaxed);
+        return FFX_ERROR;
+    }
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
@@ -4316,6 +4321,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"DLSS.Pre.Exposure", safe_pre);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", safe_delta);
+            // Provide camera frustum metadata unconditionally for OptiScaler (`A-10`).
+            if planes[0].is_finite() && planes[1].is_finite() && fov.is_finite() && fov > 0.0 {
+                let (near, far) = if depth_inverted {
+                    (planes[1], planes[0])
+                } else {
+                    (planes[0], planes[1])
+                };
+                map.set_f32(c"CameraNear", near);
+                map.set_f32(c"CameraFar", far);
+                map.set_f32(c"FOV", fov);
+            }
             crate::cardzones::own(
                 list,
                 if rr { "layer: DLSS Ray Reconstruction" } else { "layer: DLSS Super Resolution" },

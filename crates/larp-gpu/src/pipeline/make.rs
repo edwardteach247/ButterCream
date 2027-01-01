@@ -10727,16 +10727,24 @@ fn fault_access_kind(access: usize) -> &'static str {
     }
 }
 
-/// The range `dll` is mapped at, if it is loaded.
+/// The range `dll` is mapped at, pinned permanently via `GET_MODULE_HANDLE_EX_FLAG_PIN`
+/// so the lock-free VEH ranges stay valid for the process lifetime (`B-11`).
 fn module_range(dll: &str) -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW, GetModuleHandleW,
+    };
     use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let name: Vec<u16> = dll.encode_utf16().chain([0]).collect();
-    // SAFETY: a NUL-terminated module name; if loaded it remains resident with
-    // the D3D12 device and the query only populates `info`.
+    // SAFETY: a NUL-terminated module name; pinning keeps the module resident so
+    // the lock-free VEH never dereferences stale ranges.
     unsafe {
-        let module = GetModuleHandleW(name.as_ptr());
+        let mut module = std::ptr::null_mut();
+        if GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, name.as_ptr(), &mut module) == 0
+            || module.is_null()
+        {
+            module = GetModuleHandleW(name.as_ptr());
+        }
         if module.is_null() {
             return None;
         }
@@ -10752,6 +10760,18 @@ fn module_range(dll: &str) -> Option<(u64, u64)> {
         }
         let base = info.lpBaseOfDll as u64;
         Some((base, base.saturating_add(u64::from(info.SizeOfImage))))
+    }
+}
+
+/// Formats `rip` as `<module>+<offset>` when it falls inside a pinned compiler
+/// range (`B-11`), keeping formatting strictly off the lock-free VEH path.
+fn fault_site_label(rip: u64, amdxc: (u64, u64), igc: (u64, u64)) -> String {
+    if amdxc.0 < amdxc.1 && (amdxc.0..amdxc.1).contains(&rip) {
+        format!("amdxc64.dll+{:#x}", rip - amdxc.0)
+    } else if igc.0 < igc.1 && (igc.0..igc.1).contains(&rip) {
+        format!("igc-default64.dll+{:#x}", rip - igc.0)
+    } else {
+        format!("{rip:#x}")
     }
 }
 
@@ -10999,11 +11019,16 @@ fn record_igc_fault(slot: usize) {
         return;
     };
     let access = FAULT_ACCESS[slot].load(Ordering::Relaxed);
+    let rip = FAULT_RIP[slot].load(Ordering::Relaxed);
+    let amdxc = (AMDXC_BASE.load(Ordering::Relaxed), AMDXC_END.load(Ordering::Acquire));
+    let igc = (IGC_BASE.load(Ordering::Relaxed), IGC_END.load(Ordering::Acquire));
+    let site = fault_site_label(rip, amdxc, igc);
     tracing::error!(
         key = p.key(),
         shaders = ?p.shaders,
         access = format_args!("{} ({access})", fault_access_kind(access)),
-        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+        site = %site,
+        rip = format_args!("{rip:#x}"),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "igc-default64.dll faulted making a pipeline: recorded in warm-bad.txt without parking worker (LARP_COMPILER_GUARD=0: not observed)"
     );
@@ -11031,11 +11056,16 @@ fn lost(slot: usize) {
     };
     let parked = GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed) + 1;
     let access = FAULT_ACCESS[slot].load(Ordering::Relaxed);
+    let rip = FAULT_RIP[slot].load(Ordering::Relaxed);
+    let amdxc = (AMDXC_BASE.load(Ordering::Relaxed), AMDXC_END.load(Ordering::Acquire));
+    let igc = (IGC_BASE.load(Ordering::Relaxed), IGC_END.load(Ordering::Acquire));
+    let site = fault_site_label(rip, amdxc, igc);
     tracing::error!(
         key = p.key(),
         shaders = ?p.shaders,
         access = format_args!("{} ({access})", fault_access_kind(access)),
-        rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
+        site = %site,
+        rip = format_args!("{rip:#x}"),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (LARP_COMPILER_GUARD=0: not caught)"
     );
