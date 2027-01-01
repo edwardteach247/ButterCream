@@ -38,6 +38,7 @@ const SCOPED_SOURCES: &[&str] = &[
     "emit/by_hash/reflected_leaves.rs",
     "emit/by_hash/sample_grad_bias.rs",
     "emit/by_hash/sun_cull.rs",
+    "emit/by_hash/young_light.rs",
     "emit/cascade_tiles.rs",
     "emit/diffuse_guard.rs",
     "emit/exchanges.rs",
