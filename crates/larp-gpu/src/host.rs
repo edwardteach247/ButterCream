@@ -1220,10 +1220,12 @@ fn async_copy_submit_on() -> bool {
     })
 }
 
-/// `LARP_COPY_WAIT_BEFORE_SIGNAL` (default ON on native Windows when `!on_wine() && !d3d12_debug()`;
-/// set `0`/`off`/`false`/`no` to disable): lets native Windows WDDM issue
-/// `queues[queue].Wait(&copy_fence, target)` without stalling `larp-submit` behind
-/// `larp-copy-submit`'s `copy_queue.Signal` call first.
+/// `LARP_COPY_WAIT_BEFORE_SIGNAL` (default OFF; set `1`/`on`/`true`/`yes` to opt in):
+/// wait-before-signal on `copy_fence`/`stream_copy_fence`/`upload_fence` triggered
+/// single-frame black-albedo/road flashes on Maxwell (`582.78`, `3/4` repro) and
+/// Pascal (`560.94`, `1/2` repro) (`BNT-191`), plus WDDM AB-BA deadlocks (`07f1c012`).
+/// Defaulting OFF guarantees `Signal()` is submitted before `GRAPHICS`/`COMPUTE`
+/// issues `Wait()`.
 #[inline]
 fn copy_wait_before_signal_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1233,7 +1235,7 @@ fn copy_wait_before_signal_on() -> bool {
             Some(v) if !v.is_empty() => {
                 !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
             }
-            _ => !on_wine() && !d3d12_debug(),
+            _ => false,
         };
         if requested && (on_wine() || d3d12_debug()) {
             tracing::warn!(
