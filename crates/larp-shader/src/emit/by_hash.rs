@@ -60,6 +60,8 @@ pub(crate) mod shadow_mip_fuse;
 pub(crate) mod shadow_smoothing;
 #[path = "by_hash/sun_cull.rs"]
 pub(crate) mod sun_cull;
+#[path = "by_hash/young_light.rs"]
+pub(crate) mod young_light;
 #[path = "by_hash/pengvin_rdna2.rs"]
 pub(crate) mod pengvin_rdna2; // W22D-5 non-Hufflez RDNA2 bytecode patches
 #[path = "by_hash/pyramid_4x3.rs"]
@@ -861,6 +863,8 @@ pub(super) fn only_no_vignette(mut rules: impl Iterator<Item = &'static Code>) -
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut Vec<u8>) {
+    let orig_len = code.len();
+    let orig_fnv = code_key(code);
     if w3_shadow_cascades_191e::rewrite(code) {
         return;
     }
@@ -890,6 +894,7 @@ pub(crate) fn replace_code(code: &mut Vec<u8>) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
     }
+    young_light::apply(code, orig_len, orig_fnv);
 }
 
 fn program_changes(code: &[u8]) -> &'static [Change] {
@@ -1501,6 +1506,7 @@ const TYPED_COUNTS: [u64; 29] = [
 const WEAVE_LANES_TAG: u64 = 69;
 const TYPED_COUNTS_TAG: u64 = 70;
 const CONTACT_SHADOWS_SKIP_TAG: u64 = 71;
+const YOUNG_LIGHT_TAG: u64 = 72;
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -2136,6 +2142,10 @@ fn rules_for_with_phone(
         f.u64(CONTACT_SHADOWS_SKIP_TAG);
         any = true;
     }
+    if young_light::matches_hash(h) && young_light::matches_program(program) {
+        f.u64(YOUNG_LIGHT_TAG);
+        any = true;
+    }
     if whole_places_of(h) {
         f.u64(WHOLE_PLACES_TAG);
         any = true;
@@ -2377,7 +2387,7 @@ fn scoped_gates_with_lowering(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     l: &Lowering,
-) -> [(&'static str, bool); 47] {
+) -> [(&'static str, bool); 48] {
     scoped_gates_eval(
         h,
         program,
@@ -2395,7 +2405,7 @@ fn scoped_gates_eval(
     l: &Lowering,
     scene_opt_on: bool,
     tile_balance_on: bool,
-) -> [(&'static str, bool); 47] {
+) -> [(&'static str, bool); 48] {
     let all = program.is_none() || sited;
     let ms = program.as_ref().is_none_or(|p| {
         p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_))
@@ -2472,6 +2482,7 @@ fn scoped_gates_eval(
         ("emit/by_hash/reflected_leaves.rs", reflected_leaves::matches_program(program)),
         ("emit/by_hash/sample_grad_bias.rs", h == 0xd4f7_cbbb_f181_e452),
         ("emit/by_hash/sun_cull.rs", sun_cull::matches_program(program)),
+        ("emit/by_hash/young_light.rs", young_light::matches_program(program)),
         ("emit/cascade_tiles.rs", l.cascade_tiles.is_some() || l.fma_split),
         ("emit/diffuse_guard.rs", l.splice.is_some()),
         ("emit/exchanges.rs", all || wave32_cs64),
@@ -2520,7 +2531,7 @@ fn scoped_gates(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 47] {
+) -> [(&'static str, bool); 48] {
     let mut l = lowering_for(h, &[]);
     l.alike = alike;
     scoped_gates_with_lowering(h, program, sited, &l)
@@ -2540,7 +2551,7 @@ pub(crate) fn scoped_gates_for_test(
     program: Option<&crate::NativeProgram>,
     sited: bool,
     alike: bool,
-) -> [(&'static str, bool); 47] {
+) -> [(&'static str, bool); 48] {
     scoped_gates(h, program, sited, alike)
 }
 
