@@ -306,8 +306,18 @@ pub(crate) extern "system" fn set_name(this: This, name: *const u16) -> HRESULT 
 }
 
 /// The device-child method: the device that made the object, as any of
-/// the interfaces the device itself answers to.
+/// the interfaces the device itself answers to. Per D3D12 spec, null `out` or
+/// `iid` returns `E_INVALIDARG`; unknown `iid` zeroes `out` and returns
+/// `E_NOINTERFACE`; valid `iid` `AddRef`s the device and returns `S_OK`.
 pub(crate) extern "system" fn parent_device(_: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    if iid.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { out.write(std::ptr::null()) };
+        return E_INVALIDARG;
+    }
     let device = crate::device::device();
     answer(
         DEVICE,
@@ -462,5 +472,29 @@ mod tests {
         clear_private_data_in(&mut map, &count, 0x2000);
         assert!(map.is_empty());
         assert_eq!(count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn parent_device_validates_args_and_addrefs_device() {
+        let dev = crate::device::device();
+        let before = unsafe { &*dev }.refs.load(Ordering::Relaxed);
+        let mut out: This;
+
+        assert_eq!(parent_device(std::ptr::null(), &crate::device::IID, std::ptr::null_mut()), E_INVALIDARG);
+
+        out = dev;
+        assert_eq!(parent_device(std::ptr::null(), std::ptr::null(), &mut out), E_INVALIDARG);
+        assert!(out.is_null());
+
+        let unknown = guid(0x1111_2222, 0x3333, 0x4444, [0x55; 8]);
+        out = dev;
+        assert_eq!(parent_device(std::ptr::null(), &unknown, &mut out), E_NOINTERFACE);
+        assert!(out.is_null());
+
+        assert_eq!(parent_device(std::ptr::null(), &crate::device::IID, &mut out), S_OK);
+        assert_eq!(out, dev);
+        assert_eq!(unsafe { &*dev }.refs.load(Ordering::Relaxed), before + 1);
+        release(dev);
+        assert_eq!(unsafe { &*dev }.refs.load(Ordering::Relaxed), before);
     }
 }

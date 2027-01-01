@@ -82,6 +82,7 @@ mod safe_mode;
 mod script_play;
 mod shader;
 mod startup_report;
+mod steady_reflections;
 mod stream_speed;
 mod subrender;
 mod subrender_lpt;

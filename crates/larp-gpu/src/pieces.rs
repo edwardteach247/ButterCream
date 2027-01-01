@@ -222,6 +222,9 @@ const UPLOAD: u64 = 32 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
+/// The most bytes that wait for a submission however many waits ran out
+/// (more only as one upload alone).
+const LIMIT: u64 = 4 * MOST;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
 
@@ -322,6 +325,9 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// How often the title has filled it again ([`filled`]): bytes read for
+    /// a late fill before the last of them are old ([`fill_late`]).
+    fills: u64,
     /// Interior 4 KiB CPU backing pages were soft-decommitted after GPU upload
     /// (Wave 4D-1 / V3-4.5); CPU readers must treat this piece as GPU-only.
     decommitted: bool,
@@ -1011,6 +1017,8 @@ struct State {
     next_id: u64,
     large_made: u64,
     own_made: u64,
+    /// Fills that found no upload memory ([`fill_late`]).
+    late: Vec<LateFill>,
 }
 // SAFETY: D3D12 objects are free-threaded; the upload mapping is written
 // only by the thread that cut its range.
@@ -1024,10 +1032,26 @@ unsafe impl Sync for State {}
 struct CopyQueue {
     copies: Vec<PendingCopy>,
     bytes: u64,
+    /// `bytes` as it was when a wait for room ran out, [`LIMIT`] less
+    /// [`MOST`] at most, until a submission takes copies; 0 if none ran out
+    /// since ([`Self::must_wait`]).
+    waited_out: u64,
+}
+
+impl CopyQueue {
+    /// Whether an upload of `len` bytes waits for a submission first: past the
+    /// bound, with bytes there that one can take. Where a wait ran out, no
+    /// submission may be coming for a while (a loading burst can fill the
+    /// bound within one frame): another bound's worth goes by without a wait
+    /// then, or each upload behind it would stand its own second.
+    #[inline]
+    fn must_wait(&self, len: u64) -> bool {
+        self.bytes > 0 && self.bytes.saturating_add(len) > MOST + self.waited_out
+    }
 }
 
 static STATE: RwLock<Option<State>> = RwLock::new(None);
-static COPY_QUEUE: Mutex<CopyQueue> = Mutex::new(CopyQueue { copies: Vec::new(), bytes: 0 });
+static COPY_QUEUE: Mutex<CopyQueue> = Mutex::new(CopyQueue { copies: Vec::new(), bytes: 0, waited_out: 0 });
 /// Generation bumped (Release) whenever `State::pieces` is inserted, removed,
 /// or marked `written = true`, invalidating the per-thread MRU piece cache.
 static PIECES_GEN: AtomicU64 = AtomicU64::new(1);
@@ -1046,6 +1070,8 @@ static PIECES_CONTENT_GEN: AtomicU64 = AtomicU64::new(1);
 /// number so [`take_split`] skips locks when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static HAS_FILLED_COPIES: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of `State::late` non-empty.
+static ANY_LATE: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Lock-free mirror of `(bytes, count)` held in `State::resting_lists` so
 /// `host::bury_inner` includes blocked geometry pieces in `evict_stale_live_lists`
@@ -1575,10 +1601,13 @@ impl State {
                 if pqsig != 0 {
                     self.unregister_content_master(pused, pqsig, address, pid);
                 }
-                let p = self.pieces.get(&address)?;
+                let p = self.pieces.get_mut(&address)?;
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
                 if to > from {
+                    // Before the bytes are read: a late fill that read older
+                    // ones is not queued behind these.
+                    p.fills = p.fills.wrapping_add(1);
                     if palias > 0 && has_content_alias {
                         breaches.push((pkind, pbind, palias, from, to - from, false));
                     }
@@ -2304,6 +2333,10 @@ type Cut = (Arc<crate::host::PooledUpload>, u64, *mut u8);
 /// The upload memory `want` asks for, recycled through `UPLOAD_POOL` (`Atlas C60`)
 /// via `Arc<PooledUpload>`. Called with no lock held: a creation is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
+    #[cfg(test)]
+    if crate::staging::NONE_LEFT.load(Relaxed) {
+        return None;
+    }
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
@@ -2423,6 +2456,7 @@ fn give(free: &mut FreeRuns, mut first: u32, mut n: u32) {
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
 static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
+static SAID_LATE: std::sync::Once = std::sync::Once::new();
 
 fn said_once(once: &'static std::sync::Once, text: &'static str) {
     once.call_once(|| tracing::warn!("{text}"));
@@ -2727,6 +2761,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                         bind,
                         kind,
                         written: false,
+                        fills: 0,
                         decommitted: false,
                         owner_alive: true,
                         alias_refs: 0,
@@ -2903,6 +2938,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     bind,
                     kind,
                     written: false,
+                    fills: 0,
                     decommitted: false,
                     owner_alive: true,
                     alias_refs: 0,
@@ -2996,6 +3032,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     bind,
                     kind,
                     written: false,
+                    fills: 0,
                     decommitted: false,
                     owner_alive: true,
                     alias_refs: 0,
@@ -3493,8 +3530,57 @@ pub fn ended(object: usize, system: usize) {
 /// after preparing the upload. Returns `true` iff the bytes were read and
 /// staged (or written directly to ReBAR VRAM) cleanly.
 fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>, overwrite: bool) -> bool {
+    go_up_result(address, id, system, len, refill, overwrite) == Raised::Queued
+}
+
+/// What became of the bytes [`raise`] was to queue.
+#[derive(Debug, PartialEq, Eq)]
+enum Raised {
+    Queued,
+    /// Bytes could not be fully read; zeros were queued so no retry is needed.
+    Unreadable,
+    /// The piece is released, or for a late fill the card's: dropped.
+    Gone,
+    /// The piece holds what it held (no upload memory or room limit reached).
+    NoMemory,
+    /// For a late fill: the title filled the piece again after the bytes were
+    /// asked for. They may be older than what that fill queued: retry later.
+    Overtaken,
+}
+
+/// `len` bytes `at` bytes into piece `id` at `address`, which the title has
+/// filled and which are not on the card yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LateFill {
+    address: u64,
+    id: u64,
+    at: u64,
+    len: usize,
+}
+
+impl LateFill {
+    /// Whether the two write some of the same bytes of a piece.
+    fn meets(&self, other: &Self) -> bool {
+        (self.address, self.id) == (other.address, other.id)
+            && self.at < other.at.saturating_add(other.len as u64)
+            && other.at < self.at.saturating_add(self.len as u64)
+    }
+}
+
+fn late(fills: impl IntoIterator<Item = LateFill>) {
+    let mut g = state_write();
+    let late = &mut g.get_or_insert_with(State::default).late;
+    for fill in fills {
+        if !late.contains(&fill) {
+            late.push(fill);
+        }
+        ANY_LATE.store(true, Ordering::Release);
+    }
+}
+
+fn go_up_result(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>, overwrite: bool) -> Raised {
     if len == 0 {
-        return true;
+        return Raised::Queued;
     }
     let at = refill.unwrap_or(0);
     // Direct write into CPU-visible ReBAR VRAM backing.
@@ -3528,14 +3614,37 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>, 
                 let g = state_read();
                 if let Some(p) = g.as_ref().and_then(|s| s.current(address, id)) {
                     p.queued(refill);
-                } else {
-                    return false;
+                    return Raised::Queued;
                 }
+                return Raised::Gone;
             }
-            return read_ok;
+            return Raised::Unreadable;
         }
     }
-    wait_for_room(len as u64);
+    if !wait_for_room(len as u64) {
+        add(NO_UPLOAD, 1);
+        return Raised::NoMemory;
+    }
+    raise(address, id, system, len, at, refill, overwrite, None)
+}
+
+/// [`go_up`] for bytes whose room is already reserved in `COPY_QUEUE`.
+/// A late fill gives the piece's [`Piece::fills`] from before the bytes are
+/// read (`late`): whether they may still go is asked under `STATE.read()`
+/// right before queuing into `COPY_QUEUE`, as the card's writes and newer
+/// fills are stated at any time until then. The title's own fill, at its
+/// own time, goes up whatever wrote the piece before.
+#[allow(clippy::too_many_arguments)]
+fn raise(
+    address: u64,
+    id: u64,
+    system: usize,
+    len: usize,
+    at: u64,
+    refill: Option<u64>,
+    overwrite: bool,
+    late: Option<u64>,
+) -> Raised {
     let align = if len >= 64 { 64 } else { 16 };
     let ring_cut = if (len as u64) <= OWN_UPLOAD {
         // Align `>= 64 B` WC upload-ring cuts to 64 B so `larp_read_in_place_avx2_wide_start`
@@ -3551,7 +3660,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>, 
                 add(NO_UPLOAD, 1);
                 said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
                 release_room(len as u64);
-                return false;
+                return Raised::NoMemory;
             };
             let res = buffer.resource().clone();
             (res, offset, data, Some(buffer), None)
@@ -3573,17 +3682,27 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>, 
     }
     // Lock order: `STATE.read()` -> `COPY_QUEUE.lock()`. Holding `STATE.read()`
     // across the push guarantees `release()` (which takes `STATE.write()` before
-    // cancelling in `COPY_QUEUE`) cannot miss an in-flight `go_up()`.
+    // cancelling in `COPY_QUEUE`) cannot miss an in-flight `raise()`.
     let g = state_read();
-    let to = g.as_ref().and_then(|s| {
-        let p = s.current(address, id)?;
-        Some((p, s.buffers.get(&p.slot)?.resource.clone(), p.offset))
-    });
-    let Some((piece, to, offset_in)) = to else {
-        drop(g);
-        drop(ring_hold);
-        release_room(len as u64);
-        return false;
+    let to = match g.as_ref().and_then(|s| s.current(address, id).map(|p| (s, p))) {
+        Some((_, p)) if late.is_some() && p.written => Err(Raised::Gone),
+        Some((_, p)) if late.is_some_and(|fills| fills != p.fills) => Err(Raised::Overtaken),
+        Some((s, p)) => s
+            .buffers
+            .get(&p.slot)
+            .map(|b| (p, b.resource.clone(), p.offset))
+            .ok_or(Raised::Gone),
+        None => Err(Raised::Gone),
+    };
+    let (piece, to, offset_in) = match to {
+        Ok(to) => to,
+        Err(why) => {
+            drop(g);
+            drop(ring_hold);
+            drop(upload_guard);
+            release_room(len as u64);
+            return why;
+        }
     };
     let mut q = copy_queue();
     q.copies.push(PendingCopy {
@@ -3607,28 +3726,47 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>, 
     HAS_COPIES.store(true, Ordering::Release);
     if read_ok {
         piece.queued(refill);
+        Raised::Queued
+    } else {
+        Raised::Unreadable
     }
-    read_ok
 }
 
-/// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
-fn wait_for_room(len: u64) {
+/// Waits up to a second for room, then reserves `len` through preparation
+/// and queueing until the copy is taken or cancelled. A wait that ran out
+/// ends the others that wait beside it too ([`CopyQueue::must_wait`]). False,
+/// with nothing reserved, if a wait ran out and `len` would go past [`LIMIT`].
+#[must_use]
+fn wait_for_room(len: u64) -> bool {
     let mut q = copy_queue();
-    let busy = |q: &CopyQueue| q.bytes > 0 && q.bytes + len > MOST;
-    if busy(&q) {
-        add(WAITS, 1);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&q) {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                add(WAIT_TIMEOUTS, 1);
-                break;
-            }
-            q = DRAINED.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner()).0;
+    let mut until = None;
+    loop {
+        if !q.must_wait(len) {
+            q.bytes = q.bytes.saturating_add(len);
+            return true;
         }
+        let fits = q.bytes.saturating_add(len) <= LIMIT;
+        if q.waited_out != 0 && !fits {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let until = *until.get_or_insert_with(|| {
+            add(WAITS, 1);
+            now + std::time::Duration::from_secs(1)
+        });
+        let left = until.saturating_duration_since(now);
+        if left.is_zero() {
+            add(WAIT_TIMEOUTS, 1);
+            q.waited_out = q.bytes.min(LIMIT - MOST);
+            if fits {
+                q.bytes = q.bytes.saturating_add(len);
+            }
+            drop(q);
+            DRAINED.notify_all();
+            return fits;
+        }
+        q = DRAINED.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner()).0;
     }
-    q.bytes += len;
 }
 
 fn release_room(len: u64) {
@@ -3701,6 +3839,9 @@ pub(crate) fn take_split() -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp
     let (copies, taken_bytes, has_overwrite) = {
         let mut q = copy_queue();
         let copies = std::mem::take(&mut q.copies);
+        if !copies.is_empty() {
+            q.waited_out = 0;
+        }
         HAS_COPIES.store(false, Ordering::Release);
         HAS_FILLED_COPIES.store(false, Ordering::Release);
         let mut taken_bytes = 0u64;
@@ -3786,10 +3927,97 @@ pub(crate) fn filled(system: usize, len: usize) {
         PIECES_CONTENT_GEN.fetch_add(1, Ordering::Release);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, Some(at), true);
-        add(FILLS, 1);
-        add(FILL_BYTES, n as u64);
+        match go_up_result(address, id, from, n, Some(at), true) {
+            Raised::NoMemory => {
+                said_once(
+                    &SAID_LATE,
+                    "pieces: no upload memory; a vertex copy's bytes go up at a later frame (said once; counted)",
+                );
+                late([LateFill { address, id, at, len: n }]);
+            }
+            Raised::Queued | Raised::Unreadable => {
+                add(FILLS, 1);
+                add(FILL_BYTES, n as u64);
+            }
+            Raised::Gone | Raised::Overtaken => {}
+        }
     }
+}
+
+/// Retries fills that found no upload memory using the bytes their system
+/// copies hold now, until [`crate::heapfeed::FAILS_A_FLIP`] of them find
+/// none again (or no room without waiting). Untried fills stay at the front
+/// for the next call so one failing fill does not head-of-line block others;
+/// only a fill overlapping one put off stays behind it to preserve order.
+/// Never writes into a released piece or one marked `written` (GPU-owned).
+/// A fill overtaken by a newer CPU fill retries on the next call.
+pub(crate) fn fill_late() {
+    if !ANY_LATE.load(Ordering::Acquire) || !ANY_LATE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let fills = state_write().as_mut().map(|s| std::mem::take(&mut s.late)).unwrap_or_default();
+    if fills.is_empty() {
+        return;
+    }
+    let (mut next, mut put_off) = (Vec::new(), Vec::new());
+    let mut fails = 0usize;
+    for fill in fills {
+        if put_off.iter().any(|before: &LateFill| before.meets(&fill)) {
+            put_off.push(fill);
+            continue;
+        }
+        if fails == crate::heapfeed::FAILS_A_FLIP {
+            next.push(fill);
+            continue;
+        }
+        // Lock order: `STATE.read()` -> `COPY_QUEUE.lock()`.
+        let found = {
+            let g = state_read();
+            g.as_ref().and_then(|s| {
+                let p = s.pieces.get(&fill.address).filter(|p| p.id == fill.id && !p.written)?;
+                let system = p.system.checked_add(fill.at as usize)?;
+                let so_far = p.fills;
+                let mut q = copy_queue();
+                let room = !q.must_wait(fill.len as u64);
+                if room {
+                    q.bytes = q.bytes.saturating_add(fill.len as u64);
+                }
+                Some((system, so_far, room))
+            })
+        };
+        let Some((system, so_far, room)) = found else { continue };
+        let raised = if room {
+            raise(fill.address, fill.id, system, fill.len, fill.at, Some(fill.at), true, Some(so_far))
+        } else {
+            Raised::NoMemory
+        };
+        match raised {
+            Raised::Queued | Raised::Unreadable => {
+                add(FILLS, 1);
+                add(FILL_BYTES, fill.len as u64);
+            }
+            Raised::Gone => {}
+            Raised::Overtaken => put_off.push(fill),
+            Raised::NoMemory => {
+                fails += 1;
+                put_off.push(fill);
+            }
+        }
+    }
+    next.append(&mut put_off);
+    if next.is_empty() {
+        return;
+    }
+    // Keep retried/deferred fills ahead of any new ones that arrived meanwhile.
+    let mut g = state_write();
+    let late = &mut g.get_or_insert_with(State::default).late;
+    for newer in late.drain(..) {
+        if !next.contains(&newer) {
+            next.push(newer);
+        }
+    }
+    *late = next;
+    ANY_LATE.store(true, Ordering::Release);
 }
 
 /// The streaming allocator takes the memory `[system, system + len)` back
@@ -4964,6 +5192,7 @@ mod tests {
                 bind: 0,
                 kind: Kind::Other,
                 written: false,
+                fills: 0,
                 decommitted: false,
                 owner_alive: true,
                 alias_refs: 0,
@@ -5103,6 +5332,7 @@ mod tests {
                 bind,
                 kind,
                 written: false,
+                fills: 0,
                 decommitted: false,
                 owner_alive: true,
                 alias_refs: 0,
@@ -5615,5 +5845,150 @@ mod tests {
         assert!(s.at(unmapped).is_none());
         assert_eq!(system_va_from(unmapped, None), unmapped);
         assert_eq!(system_va(unmapped), unmapped);
+    }
+
+    static TEST_QUEUE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn after_a_wait_ran_out_none_waits_until_copies_are_taken_or_as_many_more_came() {
+        let mut q = CopyQueue { copies: Vec::new(), bytes: 0, waited_out: 0 };
+        assert!(!q.must_wait(MOST + 1), "nothing there that a submission could take");
+        q.bytes = MOST;
+        assert!(q.must_wait(1));
+        q.waited_out = q.bytes;
+        q.bytes += 1;
+        assert!(!q.must_wait(MOST - 1));
+        assert!(q.must_wait(MOST), "as much again came, and no submission");
+        // Past LIMIT, wait_for_room returns false once waited_out != 0.
+        q.bytes = LIMIT;
+        q.waited_out = LIMIT - MOST;
+        assert!(q.must_wait(1));
+        assert!(q.bytes.saturating_add(1) > LIMIT);
+    }
+
+    #[test]
+    fn one_wait_that_ran_out_is_not_waited_again_by_the_uploads_behind_it() {
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut q = copy_queue();
+            q.bytes = 0;
+            q.waited_out = 0;
+        }
+        assert!(wait_for_room(MOST));
+        let second = std::time::Duration::from_secs(1);
+        let began = std::time::Instant::now();
+        assert!(wait_for_room(1));
+        assert!(began.elapsed() >= second, "the first waits for a submission");
+        let began = std::time::Instant::now();
+        assert!((0..4).all(|_| wait_for_room(1)));
+        assert!(
+            began.elapsed() < second,
+            "each upload behind it waited too: {:?}",
+            began.elapsed()
+        );
+        {
+            let mut q = copy_queue();
+            q.bytes = 0;
+            q.waited_out = 0;
+        }
+    }
+
+    #[test]
+    fn waits_that_run_out_do_not_let_more_than_the_limit_wait() {
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut q = copy_queue();
+            q.bytes = 0;
+            q.waited_out = 0;
+        }
+        assert!(wait_for_room(LIMIT - 1), "one upload alone may be of any size");
+        assert!(wait_for_room(1), "up to the limit once its wait ran out");
+        let began = std::time::Instant::now();
+        assert!((0..4).all(|_| !wait_for_room(1)), "past the limit");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(1),
+            "waited for a submission again: {:?}",
+            began.elapsed()
+        );
+        {
+            let mut q = copy_queue();
+            assert_eq!((q.bytes, q.waited_out), (LIMIT, LIMIT - MOST));
+            q.bytes = 0;
+            q.waited_out = 0;
+        }
+        assert!(wait_for_room(1));
+        {
+            let mut q = copy_queue();
+            q.bytes = 0;
+            q.waited_out = 0;
+        }
+    }
+
+    #[test]
+    fn late_fill_meets_checks_piece_and_byte_overlap() {
+        let a = LateFill { address: 0x1000, id: 7, at: 100, len: 50 };
+        let overlap = LateFill { address: 0x1000, id: 7, at: 149, len: 10 };
+        let adjacent = LateFill { address: 0x1000, id: 7, at: 150, len: 10 };
+        let diff_id = LateFill { address: 0x1000, id: 8, at: 100, len: 50 };
+        let diff_addr = LateFill { address: 0x2000, id: 7, at: 100, len: 50 };
+        let high = LateFill { address: 0x1000, id: 7, at: u64::MAX - 4, len: 8 };
+        assert!(a.meets(&overlap) && overlap.meets(&a));
+        assert!(!a.meets(&adjacent) && !adjacent.meets(&a));
+        assert!(!a.meets(&diff_id));
+        assert!(!a.meets(&diff_addr));
+        assert!(!a.meets(&high) && high.meets(&high));
+    }
+
+    #[test]
+    fn fill_late_skips_written_and_gone_and_rotates_non_hol() {
+        let _guard = TEST_QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_state = state_write().take();
+        let (saved_bytes, saved_waited_out) = {
+            let mut q = copy_queue();
+            let prev = (q.bytes, q.waited_out);
+            q.bytes = LIMIT;
+            q.waited_out = LIMIT - MOST;
+            prev
+        };
+        let saved_any_late = ANY_LATE.swap(false, Ordering::AcqRel);
+
+        let mut s = State::default();
+        insert_test_piece(&mut s, 0x10000, 0x5000_0000, 0x1000);
+        s.pieces.get_mut(&0x10000).unwrap().written = true;
+        insert_test_piece(&mut s, 0x20000, 0x5001_0000, 0x1000);
+        insert_test_piece(&mut s, 0x30000, 0x5002_0000, 0x1000);
+        insert_test_piece(&mut s, 0x40000, 0x5003_0000, 0x1000);
+
+        let gone = LateFill { address: 0x90000, id: 1, at: 0, len: 64 };
+        let stale_id = LateFill { address: 0x20000, id: 0x20000 + 1, at: 0, len: 64 };
+        let gpu_written = LateFill { address: 0x10000, id: 0x10000, at: 0, len: 64 };
+        let fail_a = LateFill { address: 0x20000, id: 0x20000, at: 0, len: 64 };
+        let overlap_a = LateFill { address: 0x20000, id: 0x20000, at: 32, len: 64 };
+        let fail_b = LateFill { address: 0x30000, id: 0x30000, at: 0, len: 64 };
+        let untried_c = LateFill { address: 0x40000, id: 0x40000, at: 0, len: 64 };
+
+        *state_write() = Some(s);
+        late([gone, stale_id, gpu_written, fail_a, overlap_a, fail_b, untried_c]);
+        let began = std::time::Instant::now();
+        fill_late();
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(1),
+            "fill_late must never block waiting for room"
+        );
+        assert!(ANY_LATE.load(Ordering::Acquire));
+        let left = state_read().as_ref().unwrap().late.clone();
+        // Gone, stale-id, and GPU-written fills are dropped without counting as failures.
+        // `fail_a` and `fail_b` hit FAILS_A_FLIP (2); `overlap_a` stays behind `fail_a`;
+        // `untried_c` moves to the front for the next flip (non-head-of-line!).
+        assert_eq!(left, vec![untried_c, fail_a, overlap_a, fail_b]);
+
+        // Restore global state cleanly.
+        *state_write() = saved_state;
+        {
+            let mut q = copy_queue();
+            q.bytes = saved_bytes;
+            q.waited_out = saved_waited_out;
+        }
+        ANY_LATE.store(saved_any_late, Ordering::Release);
     }
 }
