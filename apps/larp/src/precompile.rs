@@ -1046,7 +1046,27 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     if is_amd
         && let Some(local_appdata) = std::env::var_os("LOCALAPPDATA")
     {
-        let amd_dxc_cache = PathBuf::from(local_appdata).join("AMD").join("DxcCache");
+        let amd_root = PathBuf::from(local_appdata).join("AMD");
+        let amd_dxc_cache = amd_root.join("DxcCache");
+        let amd_dx_cache = amd_root.join("DxCache");
+        // Diagnostic only (`WL30-A07b`): warn on broken junctions/symlinks without touching them.
+        for cache_dir in [&amd_dxc_cache, &amd_dx_cache] {
+            if let Ok(sym) = std::fs::symlink_metadata(cache_dir) {
+                #[cfg(windows)]
+                let is_reparse = {
+                    use std::os::windows::fs::MetadataExt;
+                    (sym.file_attributes() & 0x0400) != 0
+                };
+                #[cfg(not(windows))]
+                let is_reparse = sym.file_type().is_symlink();
+                if is_reparse && std::fs::metadata(cache_dir).is_err() {
+                    tracing::warn!(
+                        path = %cache_dir.display(),
+                        "precompile: AMD shader cache directory is a broken junction/symlink"
+                    );
+                }
+            }
+        }
         let other_open = other_game_instance_open(own_exe.as_deref());
         let _ = maybe_purge_amd_dxc_cache_with_threshold(
             &amd_dxc_cache,

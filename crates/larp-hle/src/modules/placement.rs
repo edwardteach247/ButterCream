@@ -453,12 +453,13 @@ fn resolve_placement_mode(
 /// domains over `fast` cores and the process `allowed` mask, returns
 /// `Some((ccd0_preferred, ccd1_secondary))` when at least 2 disjoint fast-core L3
 /// domains exist (e.g., dual-CCD Ryzen 9 7950X3D/9950X3D/7900X3D/9900X3D) with
-/// `>= 8` logical CPUs on each CCD. Returns `None` on single-CCD / hybrid Intel CPUs.
+/// `>= 12` logical CPUs on each CCD (`B-15`: excludes Zen 2 4C/8T CCX pairs).
+/// Returns `None` on single-CCD / hybrid Intel CPUs.
 pub(super) fn detect_dual_ccd_masks(caches: &[(u64, u64)], fast: u64, allowed: u64) -> Option<(u64, u64)> {
     let mut domains: Vec<(u64, u64)> = caches
         .iter()
         .map(|&(size, mask)| (size, mask & fast & allowed))
-        .filter(|&(_, m)| m.count_ones() >= 8)
+        .filter(|&(_, m)| m.count_ones() >= 12)
         .collect();
     domains.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.trailing_zeros().cmp(&b.1.trailing_zeros())));
     domains.dedup_by_key(|d| d.1);
@@ -467,7 +468,7 @@ pub(super) fn detect_dual_ccd_masks(caches: &[(u64, u64)], fast: u64, allowed: u
     }
     let ccd0 = domains[0].1;
     let ccd1 = domains[1..].iter().fold(0u64, |acc, &(_, m)| acc | (m & !ccd0));
-    (ccd0.count_ones() >= 8 && ccd1.count_ones() >= 8).then_some((ccd0, ccd1))
+    (ccd0.count_ones() >= 12 && ccd1.count_ones() >= 12).then_some((ccd0, ccd1))
 }
 
 /// Validates whether `cores` and L3 `caches` form two equal-size, equal-width,

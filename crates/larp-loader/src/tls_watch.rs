@@ -238,12 +238,37 @@ pub(crate) fn arm_this_thread() {
             tracing::debug!(thread, block, "TLS write watch: armed (the first thread)");
         }
     } else {
+        disarm_registers();
         set_state(slot, NOT_FIRING);
         if THREADS_NOT_FIRING.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::debug!(
                 thread,
                 "TLS write watch: the debug registers read back as set, but the test writes did not all fire"
             );
+        }
+    }
+}
+
+/// Pure helper clearing our `Dr0..Dr2` / `Dr6` / `Dr7` watch bits without
+/// disturbing any unrelated debug-register bits (`W37-B25`).
+#[inline]
+fn clear_watch_dr7(dr7: u64) -> u64 {
+    dr7 & !DR7_MASK
+}
+
+/// Disarms this thread's hardware watchpoints on `NOT_FIRING` / error paths (`W37-B25`).
+fn disarm_registers() {
+    if let Some(mut context) = debug_registers() {
+        let c = &mut context.0;
+        c.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
+        c.Dr0 = 0;
+        c.Dr1 = 0;
+        c.Dr2 = 0;
+        c.Dr6 = 0;
+        c.Dr7 = clear_watch_dr7(c.Dr7);
+        // SAFETY: clears only this thread's hardware debug registers.
+        unsafe {
+            let _ = SetThreadContext(GetCurrentThread(), c);
         }
     }
 }

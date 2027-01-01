@@ -321,14 +321,34 @@ fn with_later_lines(text: &str, moved: &Moved) -> Option<String> {
     Some(format!("{text}{gap}{}", missing.replace('\n', end)))
 }
 
+/// Renames `src` over `dst`, retrying briefly on transient Windows sharing violations (`B-17`).
+fn rename_with_retry(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    let mut last = None;
+    for attempt in 0..5 {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 /// Adds the later lines to the bindings file.
 fn add_later_lines(path: &std::path::Path, moved: &Moved) {
     let Some(text) = std::fs::read_to_string(path).ok().and_then(|t| with_later_lines(&t, moved)) else { return };
     // Beside it first: a write cut short must not cost the player's keys.
     let new = path.with_extension("new");
-    match std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, path)) {
+    match std::fs::write(&new, text).and_then(|()| rename_with_retry(&new, path)) {
         Ok(()) => tracing::info!(path = %path.display(), "native input: new lines added to the bindings"),
-        Err(e) => tracing::warn!(path = %path.display(), error = %e, "native input: new lines not added to the bindings"),
+        Err(e) => {
+            let _ = std::fs::remove_file(&new);
+            tracing::warn!(path = %path.display(), error = %e, "native input: new lines not added to the bindings");
+        }
     }
 }
 

@@ -463,7 +463,9 @@ float3 ratio_blend_linear(float3 base_lin, float3 nr_lin, float ref_white, float
     float n_l = luma709(n);
     float knee = max(ref_white, 1.0);
     float hi_w = 1.0 / (1.0 + max(b_l - knee, 0.0) / knee);
-    float blend_s = s * hi_w;
+    // Near-black weighting (`A-22`): suppress NR ratio amplification in deep blacks.
+    float lo_w = saturate(b_l / (0.002 * knee));
+    float blend_s = s * hi_w * lo_w;
     float target_l = lerp(b_l, n_l, blend_s);
     float ratio = (b_l > 1e-5) ? clamp(target_l / b_l, 0.0, 4.0) : 1.0;
     float3 scaled = b * ratio;
@@ -850,7 +852,9 @@ fn ratio_blend_linear(base: [f32; 3], nr: [f32; 3], ref_white: f32, strength: f3
     let n_l = luma709(n);
     let knee = finite_nonneg(ref_white).max(1.0);
     let hi_w = 1.0 / (1.0 + (b_l - knee).max(0.0) / knee);
-    let blend_s = s * hi_w;
+    // Near-black weighting (`A-22`): matches HLSL `lo_w = saturate(b_l / (0.002 * knee))`.
+    let lo_w = (b_l / (0.002 * knee)).clamp(0.0, 1.0);
+    let blend_s = s * hi_w * lo_w;
     let target_l = b_l + (n_l - b_l) * blend_s;
     let ratio = if b_l > 1e-5 { (target_l / b_l).clamp(0.0, 4.0) } else { 1.0 };
     [0, 1, 2].map(|i| {

@@ -174,6 +174,10 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct Copied<T = ID3D12Resource> {
     /// The recording's identifier on the command list.
     pub(crate) id: u64,
+    /// The host command list identifier that recorded the copy (`B-35`).
+    pub(crate) list_id: u64,
+    /// The `hudless` frame sequence number active when the copy was recorded (`B-35`).
+    pub(crate) frame_id: u64,
     /// The host texture copied (its address).
     pub(crate) target: usize,
     /// The colour captured before the interface draw.
@@ -189,6 +193,7 @@ static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 /// left behind when it turns off (`56-mothercore 741cd28`).
 static HUD_SUBMITTED_ANY: AtomicBool = AtomicBool::new(false);
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static HUD_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The textures the copies go to in turn (a present reads one while later
 /// lists may already be recorded), with their size and format.
@@ -330,7 +335,13 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
     pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.push(Copied {
+        id,
+        list_id: list.id(),
+        frame_id: HUD_FRAME_ID.load(Ordering::Acquire),
+        target: shown,
+        texture: copy,
+    });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -487,13 +498,21 @@ pub(crate) fn discard_skipped_present(shown: &ID3D12Resource) {
     drop(discarded);
 }
 
-/// Take the first submitted colour and return any duplicates for release after unlocking.
+/// Take the first submitted colour and return any same-or-older-frame duplicates
+/// for release after unlocking, preserving strictly newer pipelined captures (`B-35`).
 pub(crate) fn take_presented_copy<T>(
     submitted: &mut Vec<Copied<T>>,
     target: usize,
 ) -> (Option<T>, Vec<Copied<T>>) {
-    let mut matches = submitted.extract_if(.., |c| c.target == target);
-    (matches.next().map(|c| c.texture), matches.collect())
+    let Some(pos) = submitted.iter().position(|c| c.target == target) else {
+        return (None, Vec::new());
+    };
+    let first = submitted.remove(pos);
+    let cutoff_frame = first.frame_id;
+    let duplicates = submitted
+        .extract_if(.., |c| c.target == target && c.frame_id <= cutoff_frame)
+        .collect();
+    (Some(first.texture), duplicates)
 }
 
 /// At a present of host texture `shown`: it is one the title presents
@@ -502,6 +521,7 @@ pub(crate) fn take_presented_copy<T>(
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+    HUD_FRAME_ID.fetch_add(1, Ordering::AcqRel);
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
@@ -574,7 +594,7 @@ mod tests {
     #[test]
     fn submission_order_survives_eviction_presentation_and_discard() {
         let mut pending: Vec<_> = (1..=10)
-            .map(|id| Copied { id, target: id as usize % 3, texture: id })
+            .map(|id| Copied { id, list_id: id * 10, frame_id: 1, target: id as usize % 3, texture: id })
             .collect();
         let mut submitted = Vec::new();
         for id in [2, 1, 4, 3, 5, 6, 8, 7, 9, 4, 42] {
@@ -590,6 +610,19 @@ mod tests {
         assert_eq!(ids(&discard_submitted_for_target(&mut submitted, 0)), [3, 6, 9]);
         assert_eq!(ids(&submitted), [5, 8]);
         assert_eq!(take_presented_copy(&mut submitted, 0).0, None);
+    }
+
+    #[test]
+    fn take_presented_copy_preserves_newer_frame_provenance() {
+        let mut submitted = vec![
+            Copied { id: 1, list_id: 100, frame_id: 7, target: 42, texture: 11 },
+            Copied { id: 2, list_id: 101, frame_id: 7, target: 42, texture: 12 },
+            Copied { id: 3, list_id: 102, frame_id: 8, target: 42, texture: 13 },
+        ];
+        let (first, extras) = take_presented_copy(&mut submitted, 42);
+        assert_eq!(first, Some(11));
+        assert_eq!(extras.iter().map(|c| (c.id, c.list_id, c.frame_id)).collect::<Vec<_>>(), [(2, 101, 7)]);
+        assert_eq!(submitted.iter().map(|c| (c.id, c.list_id, c.frame_id)).collect::<Vec<_>>(), [(3, 102, 8)]);
     }
 
     #[test]

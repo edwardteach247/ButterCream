@@ -1245,6 +1245,9 @@ pub(crate) const SAMPLER_DATA_SLOT: u8 = 0;
 /// (`kind == 4`) covering `(space, register)`. Zero-allocation scan; returns `false` on
 /// empty/malformed/non-PSV0 inputs.
 pub(crate) fn dxil_uses_srv(dxil: &[u8], space: u32, register: u32) -> bool {
+    if dxil.len() < 4 || &dxil[0..4] != b"DXBC" {
+        return false;
+    }
     let Ok(container) = larp_shader::Container::parse(dxil) else {
         return false;
     };
@@ -1294,6 +1297,9 @@ pub(crate) fn dxil_uses_srv(dxil: &[u8], space: u32, register: u32) -> bool {
 /// NVIDIA NVAPI `op98` extension UAV (`u127, space99`, `UAVStructuredWithCounter`,
 /// `kind == 9`, `dxil_kind == 12`; `S-19`, `84-victory-ma @ 5202b23f6`).
 pub(crate) fn dxil_uses_nvapi_op98(dxil: &[u8]) -> bool {
+    if dxil.len() < 4 || &dxil[0..4] != b"DXBC" {
+        return false;
+    }
     let Ok(container) = larp_shader::Container::parse(dxil) else {
         return false;
     };
@@ -1374,6 +1380,9 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
     if (!vs_replaced && !native_zero_gs) || ZERO_GS_RECT_VS.binary_search(&vs_hash).is_err() {
         return false;
     }
+    if vs_dxil.len() < 4 || &vs_dxil[0..4] != b"DXBC" {
+        return false;
+    }
     let Ok(vs) = larp_shader::Container::parse(vs_dxil) else {
         return false;
     };
@@ -1394,6 +1403,9 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
     let Some(ps_bytes) = ps_dxil else {
         return true;
     };
+    if ps_bytes.len() < 4 || &ps_bytes[0..4] != b"DXBC" {
+        return false;
+    }
     let Ok(ps) = larp_shader::Container::parse(ps_bytes) else {
         return false;
     };
@@ -2482,6 +2494,9 @@ fn dxil_ps_no_discard(ps_dxil: &[u8]) -> bool {
         }
     }
 
+    if ps_dxil.len() < 4 || &ps_dxil[0..4] != b"DXBC" {
+        return false;
+    }
     let Ok(container) = larp_shader::Container::parse(ps_dxil) else {
         return false;
     };

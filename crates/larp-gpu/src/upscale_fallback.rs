@@ -30,7 +30,15 @@ cbuffer Sizes : register(b0) {
 void cs(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= size)) return;
     float2 uv = clamp((float2(id.xy) + 0.5) / float2(size) * scale, low, high);
-    output[id.xy] = source.SampleLevel(smooth_, uv, 0);
+    float4 c = source.SampleLevel(smooth_, uv, 0);
+    // Bitwise finite check (`A-21`): avoid `isfinite()` and zero any NaN/Inf lanes.
+    uint4 bad = (asuint(c) & 0x7F800000u) == 0x7F800000u;
+    output[id.xy] = float4(
+        bad.x ? 0.0 : c.x,
+        bad.y ? 0.0 : c.y,
+        bad.z ? 0.0 : c.z,
+        bad.w ? 0.0 : c.w
+    );
 }
 "#;
 

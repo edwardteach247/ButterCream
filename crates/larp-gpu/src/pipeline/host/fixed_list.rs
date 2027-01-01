@@ -57,6 +57,9 @@ impl FixedList {
         }
 
         let bytes = shader.container.get(crate::memman::Kind::Container);
+        if bytes.len() < 4 || &bytes[0..4] != b"DXBC" {
+            return None;
+        }
         let container = Container::parse(&bytes).ok()?;
         let programs = larp_shader::native_programs(container.part(FourCC::DXIL)?.data).ok()?;
         let [native] = programs.as_slice() else {
