@@ -25,6 +25,51 @@ static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
 static DUMPED_ONCE: AtomicBool = AtomicBool::new(false);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
+// Lock-free DirectStorage I/O stall attribution counters (BNT-210 / re-opened BNT-198).
+static IO_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static IO_SLOW_TOTAL: AtomicU64 = AtomicU64::new(0);
+static IO_LAST_SLOW_MS: AtomicU64 = AtomicU64::new(0);
+static IO_LAST_SLOW_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard marking a blocking `dstorage` OS/IoRing read in flight (zero locks).
+pub struct IoGuard;
+
+impl IoGuard {
+    #[inline]
+    pub fn enter() -> Self {
+        IO_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for IoGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IO_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Records a completed slow `dstorage` request (`>= 100 ms`) for watchdog attribution.
+#[inline]
+pub fn io_slow(elapsed_ms: u64) {
+    IO_SLOW_TOTAL.fetch_add(1, Ordering::Relaxed);
+    IO_LAST_SLOW_MS.store(elapsed_ms, Ordering::Relaxed);
+    IO_LAST_SLOW_AT_MS.store(now_ms().max(1), Ordering::Relaxed);
+}
+
+/// Returns `(inflight, slow_total, last_slow_ms, last_slow_age_ms, suspected_storage_stall)`.
+#[inline]
+pub(crate) fn io_stall_snapshot() -> (u64, u64, u64, u64, bool) {
+    let now = now_ms();
+    let inflight = IO_INFLIGHT.load(Ordering::Relaxed);
+    let slow_total = IO_SLOW_TOTAL.load(Ordering::Relaxed);
+    let last_slow_ms = IO_LAST_SLOW_MS.load(Ordering::Relaxed);
+    let last_at = IO_LAST_SLOW_AT_MS.load(Ordering::Relaxed);
+    let age_ms = if last_at == 0 { 0 } else { now.saturating_sub(last_at) };
+    let suspected = inflight > 0 || (last_slow_ms >= 1_000 && last_at != 0 && age_ms <= 60_000);
+    (inflight, slow_total, last_slow_ms, age_ms, suspected)
+}
+
 const STALL_WARN_MS: u64 = 12_000;
 const STALL_REPEAT_MS: u64 = 15_000;
 
@@ -113,6 +158,8 @@ fn monitor() {
         last_warn_ms = now;
         let frame = LAST_FRAME.load(Ordering::Relaxed);
         let pipelines_making = crate::pipeline::making();
+        let (io_inflight, io_slow_total, io_last_slow_ms, io_last_slow_age_ms, suspected_storage_stall) =
+            io_stall_snapshot();
         tracing::warn!(
             target: "larp_gpu::watchdog",
             stall_ms = age,
@@ -121,7 +168,17 @@ fn monitor() {
             submit = %slot_desc(SUBMIT, now),
             relay = %slot_desc(RELAY, now),
             present = %slot_desc(PRESENT, now),
-            "render pipeline watchdog: no frame presented for {age} ms"
+            io_inflight,
+            io_slow_total,
+            io_last_slow_ms,
+            io_last_slow_age_ms,
+            suspected_storage_stall,
+            "render pipeline watchdog: no frame presented for {age} ms{}",
+            if suspected_storage_stall {
+                " [suspected storage/NVMe stall — check System Event Log iaStorVD/stornvme 129/153]"
+            } else {
+                ""
+            }
         );
         if age >= STALL_REPEAT_MS && !DUMPED_ONCE.swap(true, Ordering::AcqRel) {
             tracing::warn!(
@@ -129,5 +186,35 @@ fn monitor() {
                 "render pipeline watchdog: prolonged stall ({age} ms); check submit/present phases above"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_guard_and_slow_report_storage_stall_snapshot() {
+        IO_INFLIGHT.store(0, Ordering::Relaxed);
+        IO_SLOW_TOTAL.store(0, Ordering::Relaxed);
+        IO_LAST_SLOW_MS.store(0, Ordering::Relaxed);
+        IO_LAST_SLOW_AT_MS.store(0, Ordering::Relaxed);
+
+        let (inf, tot, last, _, suspected) = io_stall_snapshot();
+        assert_eq!((inf, tot, last, suspected), (0, 0, 0, false));
+
+        {
+            let _g = IoGuard::enter();
+            let (inf, _, _, _, suspected) = io_stall_snapshot();
+            assert_eq!(inf, 1);
+            assert!(suspected);
+        }
+        let (inf, _, _, _, suspected) = io_stall_snapshot();
+        assert_eq!((inf, suspected), (0, false));
+
+        io_slow(5_200);
+        let (inf, tot, last, age, suspected) = io_stall_snapshot();
+        assert_eq!((inf, tot, last, suspected), (0, 1, 5_200, true));
+        assert!(age < 5_000);
     }
 }

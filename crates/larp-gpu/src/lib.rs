@@ -230,7 +230,7 @@ pub mod tablefill;
 pub mod t2_depth_upscale;
 mod vmcalls;
 mod watch;
-mod watchdog;
+pub mod watchdog;
 mod work_queue;
 pub mod wcheap;
 pub mod wcdemand;

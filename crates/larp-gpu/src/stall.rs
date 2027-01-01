@@ -796,10 +796,22 @@ fn watch_card() {
                     StallEnd::ReadsReached => "graphics fence jumped to u64::MAX",
                     StallEnd::TimeLimit => "reached 60 s watchdog-feed cap",
                 };
+                let (io_inflight, io_slow_total, io_last_slow_ms, io_last_slow_age_ms, suspected_storage_stall) =
+                    crate::watchdog::io_stall_snapshot();
                 tracing::warn!(
                     stood_ms,
                     end = ?end,
-                    "card-watch: GPU stood still for {stood_ms} ms ({why}; LARP_STALL_FEEDS=0 disables)"
+                    io_inflight,
+                    io_slow_total,
+                    io_last_slow_ms,
+                    io_last_slow_age_ms,
+                    suspected_storage_stall,
+                    "card-watch: GPU stood still for {stood_ms} ms ({why}; LARP_STALL_FEEDS=0 disables){}",
+                    if suspected_storage_stall {
+                        " [suspected storage/NVMe stall — check iaStorVD/stornvme 129/153]"
+                    } else {
+                        ""
+                    }
                 );
             }
             CardWatchSeen::Quiet => {}

@@ -6236,7 +6236,9 @@ fn work(
                     let total_batch_bytes: usize =
                         ops.iter().fold(0usize, |acc, op| acc.saturating_add(op.out.len()));
                     let _drive_wait = DriveWaitGuard::raise(total_batch_bytes);
+                    let _io_guard = larp_gpu::watchdog::IoGuard::enter();
                     ioring::read_batch(&mut ops);
+                    drop(_io_guard);
                     drop(_drive_wait);
                     batch_op_results.reserve(ops.len());
                     for ((op, min_bytes), is_nobuf) in ops.iter().zip(op_min_bytes).zip(op_is_store_nobuf) {
@@ -6651,12 +6653,21 @@ fn work(
                 }
             }
             if elapsed_us >= 100_000 {
+                let elapsed_ms = elapsed_us / 1000;
+                larp_gpu::watchdog::io_slow(elapsed_ms);
                 let slow_n = DSTORAGE_SLOW_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                 let path = if job.request.options & MEMORY_SOURCE != 0 {
                     "(memory)"
                 } else {
                     source_path(&job.request)
                 };
+                if elapsed_ms >= 5_000 {
+                    tracing::warn!(
+                        path,
+                        elapsed_ms,
+                        "dstorage: severe storage stall (>=5 s; check System Event Log iaStorVD/stornvme 129/153; bisect with LARP_DSTORAGE_IORING=0 or LARP_DSTORAGE_STORE_ZLIB=0)"
+                    );
+                }
                 tracing::warn!(
                     path,
                     offset = job.request.offset,
@@ -9800,6 +9811,7 @@ unsafe fn read_unbuffered_aligned_raw(
             sector,
             want,
         );
+        let _io_guard = larp_gpu::watchdog::IoGuard::enter();
         let read_res = match backend {
             UnbufReadBackend::IoRingSlab => {
                 // <= 512 KiB unbuffered reads use one 4 KiB-aligned registered slab SQE
@@ -10094,6 +10106,7 @@ fn read_entry_into(entry: &File, offset: u64, out: &mut [u8], use_ioring: bool) 
             Err(hr) => break Err(hr),
         };
         let want = (out.len() - done).min(chunk_cap);
+        let _io_guard = larp_gpu::watchdog::IoGuard::enter();
         let read_res = match path {
             BufferedReadPath::IoRing => {
                 ioring::read_with_fallback(ioring_file, sync_file, &mut out[done..done + want], at)
