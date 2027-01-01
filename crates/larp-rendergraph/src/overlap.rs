@@ -1044,12 +1044,29 @@ impl TwinPlan {
     }
 }
 
+/// Origin bitmask for `EndLedger` texture entries (`BNT-230` diagnostics).
+pub const TAIL_ORIGIN_UNKNOWN: u8 = 0;
+pub const TAIL_ORIGIN_RR_EVAL: u8 = 1;
+pub const TAIL_ORIGIN_POSTFX: u8 = 2;
+
+fn format_tail_origin(bits: u8) -> &'static str {
+    match bits {
+        TAIL_ORIGIN_RR_EVAL => "rr_eval",
+        TAIL_ORIGIN_POSTFX => "postfx",
+        3 => "rr_eval+postfx",
+        _ => "unknown",
+    }
+}
+
 /// Ledger recording what Frame N's tail lists read and wrote for overlap checks
 /// against Frame N+1 head lists and Frame N+2 early start gating.
 #[derive(Clone, Debug, Default)]
 pub struct EndLedger {
     reads: Vec<(u64, Vec<ReadKind>)>,
     writes: Vec<u64>,
+    read_origins: Vec<(u64, u8)>,
+    write_origins: Vec<(u64, u8)>,
+    tail_lists_n: u32,
     read_vas: VaSpans,
     written_vas: VaSpans,
     ray_structures_touched: bool,
@@ -1076,6 +1093,9 @@ impl EndLedger {
             self.spare_readers.push(readers);
         }
         self.writes.clear();
+        self.read_origins.clear();
+        self.write_origins.clear();
+        self.tail_lists_n = 0;
         self.read_vas.clear();
         self.written_vas.clear();
         self.ray_structures_touched = false;
@@ -1100,20 +1120,34 @@ impl EndLedger {
     /// Marks the current tail conservative because an unknown/untracked list ran.
     pub fn add_unsaid_tail_list(&mut self) {
         self.unsaid = true;
+        self.tail_lists_n = self.tail_lists_n.saturating_add(1);
     }
 
     /// Merges one tail command list's [`Touch`] into this ledger.
     pub fn add_tail_list(&mut self, touch: &Touch) {
+        self.add_tail_list_with_origin(touch, TAIL_ORIGIN_UNKNOWN);
+    }
+
+    /// Merges one tail command list's [`Touch`] into this ledger, tagging origin bits
+    /// (`TAIL_ORIGIN_RR_EVAL` / `TAIL_ORIGIN_POSTFX`) for `WR_N` / `RW_N` diagnostics.
+    pub fn add_tail_list_with_origin(&mut self, touch: &Touch, origin: u8) {
+        self.tail_lists_n = self.tail_lists_n.saturating_add(1);
         if touch.unsaid_unknown_reads {
             self.unsaid = true;
             return;
         }
         for &(tex_id, kind) in &touch.read_textures {
             self.record_read(tex_id, kind);
+            if origin != TAIL_ORIGIN_UNKNOWN {
+                Self::record_origin(&mut self.read_origins, tex_id, origin);
+            }
         }
         for &tex_id in &touch.write_textures {
             if !self.writes.contains(&tex_id) {
                 self.writes.push(tex_id);
+            }
+            if origin != TAIL_ORIGIN_UNKNOWN {
+                Self::record_origin(&mut self.write_origins, tex_id, origin);
             }
         }
         self.read_vas.merge(&touch.read_vas);
@@ -1126,6 +1160,49 @@ impl EndLedger {
         if !touch.copied_twin_slots.is_empty() {
             self.record_copied_twins(&touch.copied_twin_slots);
         }
+    }
+
+    fn record_origin(table: &mut Vec<(u64, u8)>, tex_id: u64, origin: u8) {
+        if let Some((_, bits)) = table.iter_mut().find(|(id, _)| *id == tex_id) {
+            *bits |= origin;
+        } else {
+            table.push((tex_id, origin));
+        }
+    }
+
+    #[inline]
+    pub fn tail_lists_n(&self) -> u32 {
+        self.tail_lists_n
+    }
+
+    #[inline]
+    pub fn reads_len(&self) -> usize {
+        self.reads.len()
+    }
+
+    #[inline]
+    pub fn writes_len(&self) -> usize {
+        self.writes.len()
+    }
+
+    pub fn read_origin_of(&self, tex_id: u64) -> &'static str {
+        let bits = self
+            .read_origins
+            .iter()
+            .find(|(id, _)| *id == tex_id)
+            .map(|&(_, b)| b)
+            .unwrap_or(TAIL_ORIGIN_UNKNOWN);
+        format_tail_origin(bits)
+    }
+
+    pub fn write_origin_of(&self, tex_id: u64) -> &'static str {
+        let bits = self
+            .write_origins
+            .iter()
+            .find(|(id, _)| *id == tex_id)
+            .map(|&(_, b)| b)
+            .unwrap_or(TAIL_ORIGIN_UNKNOWN);
+        format_tail_origin(bits)
     }
 
     /// Records swap-chain/present texture reads and refreshes `last_end_textures`.
@@ -2017,7 +2094,7 @@ impl CrossFrameSplitter {
                 }
                 plan.exposure_write_plan = Some(wp);
             }
-            ledger.add_tail_list(&desc.touch);
+            ledger.add_tail_list_with_origin(&desc.touch, TAIL_ORIGIN_RR_EVAL);
 
             self.in_tail = true;
             self.tail_routed_any = true;
@@ -2078,7 +2155,7 @@ impl CrossFrameSplitter {
                 }
                 plan.exposure_write_plan = Some(wp);
             }
-            ledger.add_tail_list(&desc.touch);
+            ledger.add_tail_list_with_origin(&desc.touch, TAIL_ORIGIN_RR_EVAL);
 
             self.in_tail = true;
             self.tail_routed_any = true;
@@ -2123,12 +2200,6 @@ impl CrossFrameSplitter {
                 }
                 plan.exposure_write_plan = Some(wp);
             }
-            if desc.is_unsaid {
-                ledger.add_unsaid_tail_list();
-            } else {
-                ledger.add_tail_list(&desc.touch);
-            }
-
             // Lists with RT boundaries serialize on EngineGraphics and latch `tail_rejoined`
             // so later lists stay on EngineGraphics instead of ping-ponging back to TailGraphics.
             // Lists with only CPU readbacks (`has_cpu_readback`) stay on EngineGraphics so
@@ -2144,8 +2215,35 @@ impl CrossFrameSplitter {
                     plan.wait_rr_done_fence = Some(self.active_rr_fence);
                     self.tail_waited_rr_fence = self.active_rr_fence;
                 }
+                // EngineGraphics runs in GRAPHICS FIFO order (ahead of Frame N+1 GRAPHICS),
+                // so do NOT dump its texture/VA reads & writes into EndLedger (which tracks
+                // out-of-band TailGraphics / RrCompute work). Still keep `is_apart()`
+                // conservative when RT, CPU readback/query, or unsaid work ran (`BNT-230`).
+                if desc.is_unsaid {
+                    ledger.add_unsaid_tail_list();
+                } else {
+                    if desc.touch.ray_structures_touched {
+                        ledger.ray_structures_touched = true;
+                    }
+                    if desc.touch.asks_clock_or_query {
+                        ledger.hands_over_to_cpu = true;
+                    }
+                }
                 plan.route = SplitQueueRoute::EngineGraphics;
                 return plan;
+            }
+
+            let origin = if desc.is_rr_compute || desc.is_rr_tail_direct {
+                TAIL_ORIGIN_RR_EVAL
+            } else if desc.is_postfx_or_ui_tail {
+                TAIL_ORIGIN_POSTFX
+            } else {
+                TAIL_ORIGIN_UNKNOWN
+            };
+            if desc.is_unsaid {
+                ledger.add_unsaid_tail_list();
+            } else {
+                ledger.add_tail_list_with_origin(&desc.touch, origin);
             }
 
             if is_compute_queue && desc.is_compute {
@@ -3276,5 +3374,105 @@ mod tests {
         );
         assert_eq!(p1.wait_tail_fence, Some(41));
         assert!(matches!(p1.decision, Some(OverlapDecision::WaitForEnd(_))));
+    }
+
+    #[test]
+    fn bnt230_phase2_engine_graphics_does_not_pollute_end_ledger_textures() {
+        let mut splitter = CrossFrameSplitter::new();
+        let mut ledger = EndLedger::new();
+        let mut twins = TwinPlan::new();
+        let mut exposure = ExposureDefer::new();
+        let mut counters = OverlapCounters::default();
+
+        // Open Frame N tail with inline DIRECT RR (cleared on GRAPHICS deferral).
+        let mut rr_direct = SubmitListDesc {
+            is_rr_tail_direct: true,
+            ..Default::default()
+        };
+        rr_direct.touch.record_write_tex(100);
+        let _ = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut rr_direct,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        splitter.set_tail_routed_any(false);
+        ledger.begin();
+
+        // Phase 2 list with CPU readback routes to EngineGraphics -> must NOT pollute reads/writes,
+        // while keeping `hands_over_to_cpu` conservative for `is_apart()`.
+        let mut readback_gfx = SubmitListDesc {
+            has_cpu_readback: true,
+            ..Default::default()
+        };
+        readback_gfx.touch.record_write_tex(200);
+        readback_gfx.touch.record_read_tex(201, ReadKind::View(0));
+        let p_rb = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut readback_gfx,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(p_rb.route, SplitQueueRoute::EngineGraphics);
+        assert_eq!(ledger.writes_len(), 0);
+        assert_eq!(ledger.reads_len(), 0);
+        assert_eq!(ledger.tail_lists_n(), 0);
+
+        // Phase 2 pure post-FX list routes to TailGraphics -> recorded with POSTFX origin.
+        let mut postfx = SubmitListDesc {
+            is_postfx_or_ui_tail: true,
+            ..Default::default()
+        };
+        postfx.touch.record_read_tex(300, ReadKind::View(0));
+        let p_fx = splitter.plan_submit(
+            true,
+            true,
+            false,
+            RR_STEADY_WARMUP_FRAMES,
+            false,
+            0,
+            &mut postfx,
+            &mut ledger,
+            &mut twins,
+            &mut exposure,
+            &mut counters,
+        );
+        assert_eq!(p_fx.route, SplitQueueRoute::TailGraphics);
+        assert_eq!(ledger.tail_lists_n(), 1);
+        assert_eq!(ledger.read_origin_of(300), "postfx");
+
+        let fin = splitter.finalize_tail(55, &[], &mut ledger, &mut counters);
+        assert!(fin.overlapped);
+        assert!(!fin.is_apart);
+
+        // Frame N+1 writing textures from `rr_direct` (100) or `EngineGraphics` readback (200/201)
+        // must NOT trigger WaitForEnd.
+        let mut next_free = Touch::default();
+        next_free.record_write_tex(100);
+        next_free.record_write_tex(200);
+        next_free.record_write_tex(201);
+        assert_eq!(ledger.check_next_frame_list(&next_free, &twins), OverlapDecision::RunConcurrent);
+
+        // Frame N+1 writing `postfx`'s read texture (300) MUST still wait.
+        let mut next_conflict = Touch::default();
+        next_conflict.record_write_tex(300);
+        assert_eq!(
+            ledger.check_next_frame_list(&next_conflict, &twins),
+            OverlapDecision::WaitForEnd(ConflictReason::TextureWriteRead)
+        );
     }
 }

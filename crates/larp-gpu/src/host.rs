@@ -33921,6 +33921,7 @@ impl Host {
             let to = presentq::tail_overlap();
             let mut ov_split_plan = larp_rendergraph::overlap::SplitSubmitPlan::default();
             let mut ov_tail_submitted_val = 0u64;
+            let mut ov_was_in_tail = false;
             let ov_eligible = to.is_eligible();
             if ov_eligible {
                 let mut ov_touch = larp_rendergraph::overlap::Touch::default();
@@ -33933,6 +33934,10 @@ impl Host {
                 let mut held_spans_cnt = 0usize;
                 let mut va_spans_cnt = 0usize;
                 let mut step_run = false;
+                let mut any_has_copies = false;
+                let mut all_copies_only = !runs.is_empty();
+                let mut has_step_gpu_write = false;
+                let mut has_step_host = false;
                 let mut seen_held_spans: Vec<usize> = Vec::new();
                 for l in runs {
                     if l.has_rr_eval() {
@@ -33941,6 +33946,26 @@ impl Host {
                     let exp_va = l.exposure_write_va();
                     if exp_va != 0 {
                         exposure_write_va = exp_va;
+                    }
+                    if l.has_copies.load(Ordering::Relaxed) {
+                        any_has_copies = true;
+                    }
+                    if l.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS
+                        || l.has_non_compute_work.load(Ordering::Relaxed)
+                        || l.cs_epoch.load(Ordering::Relaxed) != 0
+                        || l.gfx_read_epoch.load(Ordering::Relaxed) != 0
+                        || l.gfx_uav_epoch.load(Ordering::Relaxed) != 0
+                        || l.all_stages_gen.load(Ordering::Relaxed) != 1
+                        || l.has_rr_eval()
+                        || l.rt_read.load(Ordering::Relaxed)
+                        || l.rt_write.load(Ordering::Relaxed)
+                        || exp_va != 0
+                        || l.has_gpu_write.load(Ordering::Relaxed)
+                        || l.has_raw_backs.load(Ordering::Relaxed)
+                        || l.has_readback_objs.load(Ordering::Relaxed)
+                        || l.has_texture_backs.load(Ordering::Relaxed)
+                    {
+                        all_copies_only = false;
                     }
                     if l.has_named.load(Ordering::Relaxed) {
                         let named = l.named.lock();
@@ -34009,20 +34034,27 @@ impl Host {
                                         ov_touch.record_va(*src as u64, *len as u64, false, None);
                                         ov_touch.record_va(*dst as u64, *len as u64, true, None);
                                     }
-                                    Step::Fill(_, src, len, _) | Step::HostRead(src, len, _) => {
+                                    Step::Fill(_, src, len, _) => {
+                                        ov_touch.record_va(*src as u64, *len as u64, false, None);
+                                    }
+                                    Step::HostRead(src, len, _) => {
+                                        has_step_host = true;
                                         ov_touch.record_va(*src as u64, *len as u64, false, None);
                                     }
                                     Step::Refresh(_, addr, len, _) | Step::Exact(_, addr, len, _) => {
                                         ov_touch.record_va(*addr as u64, *len as u64, false, None);
                                     }
                                     Step::GpuWrite(_, addr, len) => {
+                                        has_step_gpu_write = true;
                                         ov_touch.record_va(*addr as u64, *len as u64, true, None);
                                     }
                                     Step::Run(_) => {
                                         ov_unsaid = true;
                                         step_run = true;
                                     }
-                                    Step::Host(_) => {}
+                                    Step::Host(_) => {
+                                        has_step_host = true;
+                                    }
                                 }
                             }
                         }
@@ -34087,6 +34119,15 @@ impl Host {
                 }
                 let all_compute_lists =
                     !runs.is_empty() && runs.iter().all(|r| r.is_compute_list());
+                if all_copies_only
+                    && any_has_copies
+                    && !has_step_gpu_write
+                    && !has_step_host
+                    && !ov_touch.has_ours
+                    && !ov_unsaid
+                {
+                    ov_touch.copies_only = true;
+                }
                 let is_compute_queue = queue == crate::queues::COMPUTE;
                 let completed_tail_fence = match to.tail_fence_domain() {
                     presentq::TailFenceDomain::PresentCopyDone => {
@@ -34113,6 +34154,7 @@ impl Host {
                         && !has_rr_eval
                         && !has_rt_boundary
                         && !has_cpu_readback
+                        && !ov_touch.copies_only
                         && !runs.is_empty()
                         && runs.iter().any(|r| {
                             r.has_gpu_work()
@@ -34125,7 +34167,7 @@ impl Host {
                     exposure_write_va: 0,
                     touch: ov_touch,
                 };
-                let ov_was_in_tail = to.has_active_end();
+                ov_was_in_tail = to.has_active_end();
                 ov_split_plan = to.plan_submit(
                     is_compute_queue,
                     completed_tail_fence,
@@ -34475,8 +34517,11 @@ impl Host {
                             // Inline DIRECT DLSS-RR stays on GRAPHICS for NGX safety,
                             // but leaves the tail open so Phase 2 pure post-FX/UI lists
                             // can execute on TailGraphics behind `execute_tail_list`'s
-                            // `GRAPHICS -> hand` fence (`NS3-9.2`).
-                            to.defer_tail_open_on_graphics();
+                            // `GRAPHICS -> hand` fence (`NS3-9.2`). Guard against wiping
+                            // `EndLedger` if a real TailGraphics list already ran this frame.
+                            if !ov_was_in_tail || !to.has_tail_submitted_this_frame() {
+                                to.defer_tail_open_on_graphics();
+                            }
                         } else {
                             to.cancel_active_end();
                         }
