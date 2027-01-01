@@ -43,16 +43,19 @@ struct MeshCode {
     pixel: Option<Vec<u8>>,
 }
 
-/// The cable mesh program (`MSNC_VS_Cable`). The title asks for conservative
-/// rasterization in one of its pipelines (with pixel shader `d42a2d8a9d2c954a`),
-/// which hangs native Windows RDNA 3 drivers (`02-larpcity` `da72b5c54`,
-/// `GPL-3.0-or-later`; finding by DominickDuh, switch by hombagay, RDNA 3
-/// default + cache key by CJWLai-poem).
+/// The cable mesh programs (`MSNC_VS_Cable` and `Cable_LocalShadow`,
+/// `W37-A02`). The title asks for conservative rasterization in their
+/// pipelines, which hangs native Windows RDNA 3 drivers (`02-larpcity`
+/// `da72b5c54` / `85004632c`, `GPL-3.0-or-later`; finding by DominickDuh /
+/// BoogieWoogie23 / Sauce / RYUKI, switch by hombagay, RDNA 3 default + cache
+/// key by CJWLai-poem).
 const CABLE_MESH: &str = "38ad582f523fd7cf";
+const CABLE_LOCAL_SHADOW_MESH: &str = "32c5e0e62380b489";
 
 /// Parses `LARP_MESH_CONSERVATIVE`: `1/on/true/yes` -> `Some(true)` (keep on
 /// every card), `0/off/false/no` -> `Some(false)` (off for every mesh pipeline),
-/// unset/empty -> `None` (default: off for `CABLE_MESH` on native Windows RDNA 3).
+/// unset/empty -> `None` (default: off for `CABLE_MESH` / `CABLE_LOCAL_SHADOW_MESH`
+/// on native Windows RDNA 3).
 fn parse_mesh_conservative(raw: Option<&str>) -> Option<bool> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -71,7 +74,14 @@ fn parse_mesh_conservative(raw: Option<&str>) -> Option<bool> {
 /// Whether a mesh pipeline of mesh program `mesh` is made without conservative
 /// rasterization (`02-larpcity` `da72b5c54`, `GPL-3.0-or-later`).
 fn conservative_left_out(asked: Option<bool>, rdna3: bool, mesh: &str) -> bool {
-    asked.map_or_else(|| rdna3 && mesh.eq_ignore_ascii_case(CABLE_MESH), |keep| !keep)
+    asked.map_or_else(
+        || {
+            rdna3
+                && (mesh.eq_ignore_ascii_case(CABLE_MESH)
+                    || mesh.eq_ignore_ascii_case(CABLE_LOCAL_SHADOW_MESH))
+        },
+        |keep| !keep,
+    )
 }
 
 /// Adjusts a mesh pipeline's rasterizer state and cache-key state suffix when
@@ -7732,13 +7742,17 @@ mod graphics_state_tests {
     #[test]
     fn the_cables_lose_conservative_raster_on_rdna3_alone() {
         const CABLE_UPPER: &str = "38AD582F523FD7CF";
+        const LOCAL_SHADOW_UPPER: &str = "32C5E0E62380B489";
         const OTHER: &str = "8f690b0f5dbbce02";
         assert!(conservative_left_out(None, true, CABLE_MESH));
         assert!(conservative_left_out(None, true, CABLE_UPPER));
+        assert!(conservative_left_out(None, true, CABLE_LOCAL_SHADOW_MESH));
+        assert!(conservative_left_out(None, true, LOCAL_SHADOW_UPPER));
         assert!(!conservative_left_out(None, false, CABLE_MESH));
+        assert!(!conservative_left_out(None, false, CABLE_LOCAL_SHADOW_MESH));
         assert!(!conservative_left_out(None, true, OTHER));
         for rdna3 in [false, true] {
-            for mesh in [CABLE_MESH, OTHER] {
+            for mesh in [CABLE_MESH, CABLE_LOCAL_SHADOW_MESH, OTHER] {
                 assert!(!conservative_left_out(Some(true), rdna3, mesh));
                 assert!(conservative_left_out(Some(false), rdna3, mesh));
             }
