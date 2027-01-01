@@ -1534,15 +1534,23 @@ impl TailOverlapRuntime {
     }
 
     /// Plans where an `EXPOSURE_MEASURE_SHADER_HASH` UAV write should land.
+    ///
+    /// Permanently keeps exposure writes `WriteDirect` (`BNT-195`): deferring
+    /// Frame N's 16 B exposure write into `owned_exposure` until Frame N+1 left
+    /// Frame N reading stale exposure, causing whole-frame bright/dark oscillation
+    /// (`vg_northbeach_coastal_low` `ftf=8.24 / pulse=27.04`, `vg_gh69_lobby_light_boil`
+    /// `ftf=4.30 / pulse=8.70`). Verified on `pc-5060ti` (`20270101-020836`):
+    /// `PASS` across the full tour (`max ftf=0.99, ABAB=0.81, pulse=0.15`) AND
+    /// nearly tripled overlap (`ends_ov 874->2433`, `lists_conc 807->2293`, `free 27->67`).
+    /// Hazard ordering is preserved via `written_vas` keeping `exposure_write_va`.
     pub(crate) fn plan_exposure_write(&self, slot_va: u64) -> ExposureWritePlan {
-        let overlap_active = self.is_eligible();
         let steady = self.steady_frames();
         let camera_cut = crate::rr::camera_cut_pending();
         self.planner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .exposure
-            .plan_write(slot_va, overlap_active, camera_cut, steady)
+            .plan_write(slot_va, false, camera_cut, steady)
     }
 
     /// Lazily allocates the 256-byte default-heap UAV staging buffer for deferred exposure.
@@ -2135,7 +2143,8 @@ mod tests {
         assert!(rt.evaluate_frame(clean_overlap_inputs()).eligible);
         assert!(rt.is_eligible());
 
-        // Learn two exposure ping-pong slots, arm deferral, redirect, then settle on cut.
+        // BNT-195 regression guard: runtime `plan_exposure_write` must stay `WriteDirect`
+        // (no stale deferred redirect). Exercise `ExposureSync` state machine directly below.
         assert!(matches!(
             rt.plan_exposure_write(0x1000),
             ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup: false, .. }
@@ -2147,7 +2156,12 @@ mod tests {
         assert!(rt.arm_exposure_for_end());
         assert!(matches!(
             rt.plan_exposure_write(0x1000),
-            ExposureWritePlan::RedirectToOwned { target_slot: 1, dest_va: 0x1000, .. }
+            ExposureWritePlan::WriteDirect { bypassed_due_to_cut_or_warmup: false, .. }
+        ));
+        assert!(rt.arm_exposure_for_end());
+        assert!(matches!(
+            rt.planner.lock().unwrap().exposure.plan_write(0x2000, true, false, rt.steady_frames()),
+            ExposureWritePlan::RedirectToOwned { target_slot: 0, dest_va: 0x2000, .. }
         ));
 
         let mut tail = Touch::default();
@@ -2170,13 +2184,13 @@ mod tests {
         let cut_plan = rt.on_camera_cut();
         assert_eq!(
             cut_plan,
-            Some(ExposureCopyPlan { dest_slot: 1, dest_va: 0x1000, bytes: 16 })
+            Some(ExposureCopyPlan { dest_slot: 0, dest_va: 0x2000, bytes: 16 })
         );
         assert!(rt.has_pending_exposure_copy());
         assert!(!rt.is_eligible());
         assert_eq!(rt.steady_frames(), 0);
         assert!(rt.format_telemetry_line().contains("ends_ov=1"));
-        assert!(rt.format_telemetry_line().contains("exp_dir=2"));
+        assert!(rt.format_telemetry_line().contains("exp_dir=3"));
     }
 
     #[test]
@@ -2389,7 +2403,7 @@ mod tests {
         // Redirect succeeds -> note_redirect_submitted tags producer queue/fence, then
         // simulate allocation failure via revert_exposure_redirect -> zero pending copy.
         assert!(matches!(
-            rt.plan_exposure_write(0x1000),
+            rt.planner.lock().unwrap().exposure.plan_write(0x1000, true, false, rt.steady_frames()),
             ExposureWritePlan::RedirectToOwned { target_slot: 1, dest_va: 0x1000, .. }
         ));
         rt.note_redirect_submitted(crate::queues::GRAPHICS, 0);
@@ -2408,7 +2422,7 @@ mod tests {
         }
         assert!(rt.arm_exposure_for_end());
         assert!(matches!(
-            rt.plan_exposure_write(0x2000),
+            rt.planner.lock().unwrap().exposure.plan_write(0x2000, true, false, rt.steady_frames()),
             ExposureWritePlan::RedirectToOwned { target_slot: 0, dest_va: 0x2000, .. }
         ));
         rt.note_redirect_submitted(crate::queues::COMPUTE, 0);
@@ -2501,7 +2515,7 @@ mod tests {
         ));
         assert!(rt.arm_exposure_for_end());
         assert!(matches!(
-            rt.plan_exposure_write(VA),
+            rt.planner.lock().unwrap().exposure.plan_write(VA, true, false, rt.steady_frames()),
             ExposureWritePlan::RedirectToOwned { dest_va: VA, .. }
         ));
         // Recording phase tags `(COMPUTE, 0)` -> cross-queue flush defers safely.
@@ -2522,7 +2536,7 @@ mod tests {
         rt.has_pending_exposure.store(false, Relaxed);
         assert!(rt.arm_exposure_for_end());
         assert!(matches!(
-            rt.plan_exposure_write(VA_B),
+            rt.planner.lock().unwrap().exposure.plan_write(VA_B, true, false, rt.steady_frames()),
             ExposureWritePlan::RedirectToOwned { dest_va: VA_B, .. }
         ));
         rt.note_redirect_submitted(crate::queues::GRAPHICS, 0);
